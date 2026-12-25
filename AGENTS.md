@@ -15,17 +15,25 @@ Every file under `eval/` and `benchmarks/` is a **locked deterministic referee**
 ## Clean Ownership Slices
 - `candidates/<run_id>/` — candidate implementations (each parallel Task owns its own subfolder).
 - `workflows/` — workflow and judge prompt templates being benchmarked.
-- `LEADERBOARD.md` — integrator-only (do not edit in parallel worker PRs to avoid merge conflicts).
+- `LEADERBOARD.md` & `README.md` — integrator-only (do not edit in parallel worker PRs to avoid merge conflicts).
+
+## Concurrency & Subagent Caps (13/15 Account-Wide + Round-5 Handoff)
+- **Account-wide 15-instance limit (swarm capped at `13/15`, reserving `2` slots for the user):**
+  - Every live parent Task = `1` instance; every live child subagent = `1` instance.
+  - Each claimed task reserves `1 + subagent_budget` slots server-side in `claim_next_task` (default `subagent_budget = 1` = strictly serial **1 Actor -> wait -> 1 Blind Judge** = `2` live instances/task, allowing up to **6 simultaneous serial Tasks = `12/13`**).
+  - Never exceed your packet's `worker_protocol.max_concurrent_subagents` (default `1`). If `claim_next_task` returns `claimed: false` (`concurrency_cap_reached`), exit immediately in 1 turn so you never crowd out active judges or the user's 2 reserved slots.
+- **Per-conversation 10-subagent cap (Hard Round-5 Handoff):**
+  - 1 Fresh Actor + 1 Blind Judge = 2 subagents/round -> **max 5 rounds per parent chat**.
+  - **NEVER reuse a prior Actor or Judge subagent** across rounds and **never attempt Round 6 in the same chat**. After Round 5 (or if any subagent spawn hits a task-limit error), push your best checkpoint via `push_files` and call `update_task(..., status="ready", judge_score=..., defects=[...], ruled_out_add=[...], summary="Round 5 cap handoff")`.
 
 ## Autonomous Worker Protocol v2 (One-Prompt Loop)
 When invoked via MCP (`claim_next_task`, `push_files`, `update_task`):
-1. Call `claim_next_task(repo="MathgeniusTB2/swarm-workflow-bench")`. If `claimed: false`, stop immediately with a 1-line status.
-2. Stay a **thin delegator**: dispatch a **brand-new** Fresh Actor subagent and a **brand-new** Blind Harsh Judge subagent every round.
-   - **NEVER reuse a prior Actor or Judge subagent** across rounds (reusing a prior judge contaminates blind evaluation).
-   - **NEVER pass Actor narratives, diffs, or `ruled_out` lists to Judges** — pass only `benchmarks/<name>/SPEC.md`, candidate file(s)/renders, and raw locked referee JSON output.
+1. Call `claim_next_task(repo="MathgeniusTB2/swarm-workflow-bench")`. If `claimed: false`, stop immediately with a 1-line status and make no edits.
+2. Stay a **thin delegator**: dispatch a **brand-new** Fresh Actor subagent (`<= max_concurrent_subagents` live at once), wait for it to finish, then dispatch a **brand-new** Blind Harsh Judge subagent (see [workflows/judge_harsh.md](workflows/judge_harsh.md)).
+   - **NEVER pass Actor narratives, changelogs, diffs, or `ruled_out` lists to Judges** — pass only `benchmarks/<name>/SPEC.md`, candidate file(s)/renders, and raw locked referee JSON output.
 3. Run the benchmark's locked deterministic referee every round as a hard default-FAIL gate.
 4. Evolve the specification/prompt from concrete defects:
    - **Rebuild from scratch with the evolved spec** whenever a structural/scaling defect appears, a regression occurs, OR blind/harness scores plateau (`delta < 0.5`).
    - **Patch incrementally** only while scores climb meaningfully (`delta >= 0.5`) on localized defects.
-5. **Hard Round-5 Handoff (10-Subagent Cap Guard):** Gemini Web caps a single conversation at 10 subagents (= 5 full Actor+Judge rounds). If `target_score` is not yet reached after Round 5, **STOP immediately** — push your best checkpoint to the branch, call `update_task(..., status="ready", judge_score=..., defects=[...], ruled_out_add=[...], summary="Round 5 cap handoff")`, and let a fresh parent Task resume from Round 6 with fresh subagent budget.
-6. When `target_score` is met with 0 blocking defects, push final files via `push_files` and call `update_task(..., status="in_review", judge_score=..., evidence=..., summary=...)`.
+5. Respect the **Hard Round-5 Handoff** above if `target_score` is not met by Round 5.
+6. When `target_score` is met with 0 blocking defects, push final files via `push_files` (do NOT call `open_pull_request`, which stalls Scheduled workers; the local coordinator opens/merges PRs via `gh`) and call `update_task(..., status="in_review", judge_score=..., evidence=..., summary=...)`.
