@@ -6,7 +6,7 @@ Tracks workflow architecture, judge harshness, rounds, deterministic referee sco
 
 | Run ID | Status | Workflow | Judge Harshness | Rounds | v1 (17) | v2 (32, Local) | 250k Stress (Local) | Blind Judge | Notes |
 |---|---|---|---|---:|---:|---:|---:|---:|---|
-| `v2_code_harsh` *(branch R5)* | Ready for R6 | Protocol v2 Hybrid | Harsh | 5 | — | **10.0 / 10** (32/32) | `3.155s` | 9.0 / 10 | Round-5 handoff on `gemini/bench-zfight-v2-harsh`; fastest 32/32 on local CPU |
+| `v2_code_harsh` | **Merged** | Protocol v2 Hybrid | Harsh | 6 (R5 handoff + R6) | — | **10.0 / 10** (32/32) | `3.155s` (`2.655s` cloud) | **9.5 / 10** | Best overall on v2 (`32/32`, `0` blocking defects) |
 | `opt_f_harsh_judge` (PR #3) | **Merged** | Plateau-Hybrid | Harsh (start-at-10) | 6* | **10.0 / 10** (17/17) | **9.5 / 10** (32/32; 10.0 cloud) | `4.348s` (`2.685s` cloud) | 10.0 / 10 | Best merged v1+v2; *reused R5 subagents on R6 (fixed by Protocol v2 R5 handoff) |
 | `opt_e_hybrid` (PR #1) | **Merged** | Plateau-Hybrid | Medium | 3 | **10.0 / 10** (17/17) | **8.844 / 10** (29/32) | `3.943s` | 10.0 / 10 | Fails Luau type annotations, dict-keyed presets, non-finite rotation |
 | `opt_g_speed_first` (PR #2) | **Merged** | Speed-First Hybrid | Medium | 5 | **10.0 / 10** (17/17) | **8.688 / 10** (26/32) | **`2.499s`** | 9.7 / 10 | Fastest 250k stress; fails OOR strict, `1e200` scale, Luau types/math/dict/rot |
