@@ -22,18 +22,14 @@ Launch manual Web Tasks or staggered Hourly Scheduled Tasks with the exact same 
 @Roblox Clone Tycoon Gh Mcp Call claim_next_task(repo="MathgeniusTB2/swarm-workflow-bench"), follow its task.instructions and worker_protocol completely, and update the task status when done. If claim_next_task returns claimed=false, stop immediately with a 1-line status and do not edit anything.
 ```
 
-## Concurrency & Platform Caps (13/15 Account-Wide Guard)
+## Concurrency Cap (13/15 Account-Wide Guard)
 
-Gemini Web enforces **two** platform limits that Protocol v2 + the MCP queue enforce deterministically:
-
-1. **Account-Wide 15 Concurrent Instance Limit (Swarm Capped at `13/15`):**
-   - Every running parent Web Task = `1` instance; every running child subagent = `1` instance.
-   - The MCP queue hard-caps total swarm instances at **`13`** across all repositories, always reserving **`2` slots** for interactive user chats.
-   - Each task reserves `1 + subagent_budget` slots (default `subagent_budget = 1` -> strictly serial: **1 Actor -> wait -> 1 Blind Judge** = **2 instances/task**, supporting up to **6 parallel serial Tasks = `12/13`**).
-   - Multi-module tasks (e.g., Blender fan-out with `subagent_budget = 3` -> `4` slots) automatically reduce remaining swarm slots, and `claim_next_task` returns `claimed: false` (`concurrency_cap_reached`) if claiming another task would exceed `13/15`.
-2. **Per-Conversation 10-Subagent Cap (Hard Round-5 Handoff):**
-   - Each Actor+Judge round uses 2 fresh subagents, so a parent chat runs **at most 5 rounds**.
-   - Never attempt Round 6 in the same parent chat or reuse prior Actor/Judge subagents. After Round 5, push the best checkpoint and call `update_task(..., status="ready", defects=[...], ruled_out_add=[...])` so a fresh parent Task resumes cleanly from Round 6.
+Gemini Web enforces an **account-wide 15 concurrent live instance limit**, which Oracle `gh-mcp` enforces deterministically:
+- Every running parent Web Task = `1` instance; every running child subagent = `1` instance.
+- The MCP queue hard-caps total swarm instances at **`13/15`** across all repositories, always reserving **`2` slots** for interactive user chats.
+- Each task reserves `1 + subagent_budget` slots (default `subagent_budget = 1` -> strictly serial: **1 Actor -> wait -> 1 Blind Judge** = **2 instances/task**, supporting up to **6 parallel serial Tasks = `12/13`**).
+- Multi-module tasks (e.g., Blender fan-out with `subagent_budget = 3` -> `4` slots) automatically reduce remaining swarm slots, and `claim_next_task` returns `claimed: false` (`concurrency_cap_reached`) if claiming another task would exceed `13/15`.
+- There is **no artificial per-chat round cap** — workers keep iterating with brand-new Actor and Blind Judge subagents until reaching `target_score` with 0 blocking defects (and only checkpoint to `status="ready"` on an actual platform error or lease expiry).
 
 ## Workflow Templates & Results
 - Protocol v2 workflow: [workflows/hybrid_prompt_evolution.md](workflows/hybrid_prompt_evolution.md)

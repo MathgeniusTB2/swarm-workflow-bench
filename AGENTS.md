@@ -17,14 +17,12 @@ Every file under `eval/` and `benchmarks/` is a **locked deterministic referee**
 - `workflows/` — workflow and judge prompt templates being benchmarked.
 - `LEADERBOARD.md` & `README.md` — integrator-only (do not edit in parallel worker PRs to avoid merge conflicts).
 
-## Concurrency & Subagent Caps (13/15 Account-Wide + Round-5 Handoff)
-- **Account-wide 15-instance limit (swarm capped at `13/15`, reserving `2` slots for the user):**
+## Concurrency Cap (13/15 Account-Wide Guard)
+- **Account-wide 15 concurrent live instance limit (swarm capped at `13/15`, reserving `2` slots for the user):**
   - Every live parent Task = `1` instance; every live child subagent = `1` instance.
   - Each claimed task reserves `1 + subagent_budget` slots server-side in `claim_next_task` (default `subagent_budget = 1` = strictly serial **1 Actor -> wait -> 1 Blind Judge** = `2` live instances/task, allowing up to **6 simultaneous serial Tasks = `12/13`**).
   - Never exceed your packet's `worker_protocol.max_concurrent_subagents` (default `1`). If `claim_next_task` returns `claimed: false` (`concurrency_cap_reached`), exit immediately in 1 turn so you never crowd out active judges or the user's 2 reserved slots.
-- **Per-conversation 10-subagent cap (Hard Round-5 Handoff):**
-  - 1 Fresh Actor + 1 Blind Judge = 2 subagents/round -> **max 5 rounds per parent chat**.
-  - **NEVER reuse a prior Actor or Judge subagent** across rounds and **never attempt Round 6 in the same chat**. After Round 5 (or if any subagent spawn hits a task-limit error), push your best checkpoint via `push_files` and call `update_task(..., status="ready", judge_score=..., defects=[...], ruled_out_add=[...], summary="Round 5 cap handoff")`.
+- **No artificial round or total-subagent cap:** Keep iterating with **brand-new** Actor and Blind Judge subagents (never reuse prior subagents!) until `target_score` is reached with 0 blocking defects. Only push a checkpoint and release back to `status="ready"` if an actual platform error or lease limit interrupts execution.
 
 ## Autonomous Worker Protocol v2 (One-Prompt Loop)
 When invoked via MCP (`claim_next_task`, `push_files`, `update_task`):
@@ -35,5 +33,5 @@ When invoked via MCP (`claim_next_task`, `push_files`, `update_task`):
 4. Evolve the specification/prompt from concrete defects:
    - **Rebuild from scratch with the evolved spec** whenever a structural/scaling defect appears, a regression occurs, OR blind/harness scores plateau (`delta < 0.5`).
    - **Patch incrementally** only while scores climb meaningfully (`delta >= 0.5`) on localized defects.
-5. Respect the **Hard Round-5 Handoff** above if `target_score` is not met by Round 5.
-6. When `target_score` is met with 0 blocking defects, push final files via `push_files` (do NOT call `open_pull_request`, which stalls Scheduled workers; the local coordinator opens/merges PRs via `gh`) and call `update_task(..., status="in_review", judge_score=..., evidence=..., summary=...)`.
+5. Keep iterating until `target_score` is met with 0 blocking defects (no artificial round cap; only checkpoint to `status="ready"` on an actual platform/lease interruption).
+6. When `target_score` is met with 0 blocking defects, push final files via `push_files` (for >60 KB files, use `edits=[...]` or `append=True`, or split cleanly into modular files inside your allowed directory; do NOT call `open_pull_request`, which stalls Scheduled workers) and call `update_task(..., status="in_review", judge_score=..., evidence=..., summary=...)`.
