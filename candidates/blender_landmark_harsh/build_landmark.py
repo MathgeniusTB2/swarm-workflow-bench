@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
-"""Summit Astrolabe & Sky-Portal Beacon — Procedural Blender 3.4.1 Builder (Round 5).
+"""Procedural Summit Astrolabe & Sky-Portal Beacon landmark builder (Blender 3.4.1).
 
-Clean from-scratch implementation targeting:
-  - Compact stepped basalt dais (R=4.85 -> 4.70 -> 4.55, z_min=-0.40, deck z=0.0)
-  - 3 chamfered octagonal lantern piers at R=4.15 (30, 150, 270 deg)
-  - 3 exact-spec upgrade button pads (Astro_Beam, Astro_Ascend, Astro_Relic)
-  - Central waisted pedestal with 3 arched flying buttresses inside the R=2.35 inlay ring
-  - Bold kinematic multi-ring armillary astrolabe centered at z=5.35 (z_max ~ 9.50)
-  - Crisp carved dark basalt (no blotchy noise), warm brushed brass, radiant cyan crystal
-  - Practical beacon POINT lights + twilight-navy gradient world backdrop
-  - 4 standardized renders (hero_3q, ortho top_down, ortho side_elev, button_closeup)
+Round 7 clean from-scratch rebuild:
+- 100% unobstructed front plaza: 4 chamfered octagonal stone-and-brass lantern piers
+  at 0, 55, 125, 180 deg (R = 4.10). No pier at 270 deg.
+- Stepped 3-tier dark basalt & medium-slate dais (R_max = 4.85, z = -0.40..0.0)
+  with recessed warm-brass top-step fillet, inner sanctuary ring, radial compass spokes,
+  and subtle raised stone masonry joint ribs.
+- Waisted octagonal stone & smooth 32-segment brass pedestal with 3 continuous welded
+  swept flying buttresses (14 curve steps, stone body + outer brass spine) inside R = 2.20.
+- Physically anchored armillary astrolabe (z_center = 5.35, z_max = 9.50) with primary/secondary
+  meridian rings, tilted ecliptic band + chunky trunnion axles/bolted flanges along +-Y,
+  inner gimbal ring + trunnions/flanges along ecliptic local +-X, multi-tiered faceted
+  octagonal sky-portal crystal core with polar brass claws & filigree equatorial belt,
+  and crowned beacon spire.
+- Saturated non-blown-out emissives, Window.Y vertical twilight gradient backdrop (works in
+  both perspective and orthographic cameras), and clean CPU Cycles rendering.
 """
 from __future__ import annotations
 
 import argparse
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -22,278 +29,319 @@ import bmesh
 import bpy
 from mathutils import Euler, Matrix, Vector
 
+
 # ---------------------------------------------------------------------------
-# Spatial Constants (SPEC.md local frame, Blender Z-up)
+# CLI Argument Parsing
 # ---------------------------------------------------------------------------
-DAIS_R_OUTER = 4.85
-DAIS_R_MID = 4.70
-DAIS_R_TOP = 4.55
-DAIS_Z_MIN = -0.40
-
-INLAY_R_IN = 2.27
-INLAY_R_OUT = 2.35
-
-ASTROLABE_CENTER = Vector((0.0, 0.0, 5.35))
-R_OUTER_MERIDIAN = 2.70     # XZ plane (y=0), zero top-down parallax on button pads
-R_SECOND_MERIDIAN = 2.32    # YZ plane (x=0), bold round silhouette in side_elev
-R_ECLIPTIC = 1.98           # Tilted 28 deg around Y-axis, pinned at (0, +-y, 5.35)
-ECLIPTIC_TILT_DEG = 28.0
-R_INNER_GIMBAL = 1.52       # Rotated 55 deg around ecliptic's X-axis, pinned along ecliptic X
-INNER_TILT_DEG = 55.0
-
-BUTTON_SPECS = [
-    ("Astro_Beam",   -3.0, -1.9, (0.04, 0.88, 1.00), 4.6),   # Electric cyan
-    ("Astro_Ascend",  3.0, -1.9, (1.00, 0.70, 0.14), 4.4),   # Molten gold-amber
-    ("Astro_Relic",   0.0,  3.7, (0.80, 0.22, 1.00), 4.6),   # Royal violet-magenta
-]
-
-PIER_ANGLES_DEG = [30.0, 150.0, 270.0]
-PIER_RADIUS = 4.10
+def parse_args():
+    argv = sys.argv
+    if "--" in argv:
+        argv = argv[argv.index("--") + 1 :]
+    else:
+        argv = []
+    ap = argparse.ArgumentParser(description="Build Summit Astrolabe landmark")
+    ap.add_argument("--out-glb", required=True, help="Output GLB filepath")
+    ap.add_argument("--render-dir", required=True, help="Output directory for 4 PNG renders")
+    return ap.parse_args(argv)
 
 
 # ---------------------------------------------------------------------------
-# Scene & Material Helpers
+# Scene Reset & Material Library
 # ---------------------------------------------------------------------------
-def clear_scene() -> None:
+def clear_scene():
     bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.unit_settings.system = "METRIC"
+    scene.unit_settings.scale_length = 1.0
+    return scene
 
 
-def set_smooth_with_auto_smooth(obj: bpy.types.Object, angle_deg: float = 32.0) -> None:
-    mesh = obj.data
-    mesh.use_auto_smooth = True
-    mesh.auto_smooth_angle = math.radians(angle_deg)
-    for poly in mesh.polygons:
-        poly.use_smooth = True
+def _set_bsdf(bsdf, name: str, val):
+    if name in bsdf.inputs:
+        bsdf.inputs[name].default_value = val
 
 
-def set_flat(obj: bpy.types.Object) -> None:
-    mesh = obj.data
-    mesh.use_auto_smooth = False
-    for poly in mesh.polygons:
-        poly.use_smooth = False
-
-
-def make_principled_mat(
+def make_pbr_mat(
     name: str,
-    base_color: tuple[float, float, float],
+    base_color=(0.5, 0.5, 0.5, 1.0),
     metallic: float = 0.0,
     roughness: float = 0.5,
     specular: float = 0.5,
     clearcoat: float = 0.0,
-    clearcoat_roughness: float = 0.1,
-    emission_color: tuple[float, float, float] | None = None,
+    emission_color=None,
     emission_strength: float = 0.0,
-) -> bpy.types.Material:
-    mat = bpy.data.materials.new(name=name)
-    mat.use_nodes = True
-    nt = mat.node_tree
-    bsdf = nt.nodes.get("Principled BSDF")
-    bsdf.inputs["Base Color"].default_value = (*base_color, 1.0)
-    bsdf.inputs["Metallic"].default_value = metallic
-    bsdf.inputs["Roughness"].default_value = roughness
-    if "Specular" in bsdf.inputs:
-        bsdf.inputs["Specular"].default_value = specular
-    if "Clearcoat" in bsdf.inputs:
-        bsdf.inputs["Clearcoat"].default_value = clearcoat
-    if "Clearcoat Roughness" in bsdf.inputs:
-        bsdf.inputs["Clearcoat Roughness"].default_value = clearcoat_roughness
-    if emission_color is not None and emission_strength > 0.0:
-        bsdf.inputs["Emission"].default_value = (*emission_color, 1.0)
-        bsdf.inputs["Emission Strength"].default_value = emission_strength
-    return mat
-
-
-def make_crystal_core_mat(name: str = "Mat_Crystal_Core") -> bpy.types.Material:
+):
     mat = bpy.data.materials.new(name=name)
     mat.use_nodes = True
     nt = mat.node_tree
     nt.nodes.clear()
 
     out = nt.nodes.new("ShaderNodeOutputMaterial")
+    out.location = (300, 0)
     bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
-    lw = nt.nodes.new("ShaderNodeLayerWeight")
-    lw.inputs["Blend"].default_value = 0.42
+    bsdf.location = (0, 0)
 
-    ramp_col = nt.nodes.new("ShaderNodeValToRGB")
-    ramp_col.color_ramp.elements[0].position = 0.0
-    ramp_col.color_ramp.elements[0].color = (0.28, 0.98, 1.00, 1.0)
-    ramp_col.color_ramp.elements[1].position = 0.85
-    ramp_col.color_ramp.elements[1].color = (0.02, 0.55, 0.95, 1.0)
+    _set_bsdf(bsdf, "Base Color", base_color)
+    _set_bsdf(bsdf, "Metallic", metallic)
+    _set_bsdf(bsdf, "Roughness", roughness)
+    _set_bsdf(bsdf, "Specular", specular)
+    _set_bsdf(bsdf, "Clearcoat", clearcoat)
+    if clearcoat > 0.0:
+        _set_bsdf(bsdf, "Clearcoat Roughness", 0.08)
 
-    ramp_str = nt.nodes.new("ShaderNodeValToRGB")
-    ramp_str.color_ramp.elements[0].position = 0.0
-    ramp_str.color_ramp.elements[0].color = (1.0, 1.0, 1.0, 1.0)
-    ramp_str.color_ramp.elements[1].position = 1.0
-    ramp_str.color_ramp.elements[1].color = (0.44, 0.44, 0.44, 1.0)
+    if emission_color is not None and emission_strength > 0.0:
+        _set_bsdf(bsdf, "Emission", (*emission_color[:3], 1.0))
+        _set_bsdf(bsdf, "Emission Strength", emission_strength)
 
-    map_str = nt.nodes.new("ShaderNodeMath")
-    map_str.operation = "MULTIPLY"
-    map_str.inputs[1].default_value = 5.0
-
-    bsdf.inputs["Base Color"].default_value = (0.06, 0.72, 0.98, 1.0)
-    bsdf.inputs["Metallic"].default_value = 0.08
-    bsdf.inputs["Roughness"].default_value = 0.06
-    if "Specular" in bsdf.inputs:
-        bsdf.inputs["Specular"].default_value = 0.95
-    if "Clearcoat" in bsdf.inputs:
-        bsdf.inputs["Clearcoat"].default_value = 1.0
-    if "Clearcoat Roughness" in bsdf.inputs:
-        bsdf.inputs["Clearcoat Roughness"].default_value = 0.04
-
-    nt.links.new(lw.outputs["Facing"], ramp_col.inputs["Fac"])
-    nt.links.new(lw.outputs["Facing"], ramp_str.inputs["Fac"])
-    nt.links.new(ramp_col.outputs["Color"], bsdf.inputs["Emission"])
-    nt.links.new(ramp_str.outputs["Color"], map_str.inputs[0])
-    nt.links.new(map_str.outputs["Value"], bsdf.inputs["Emission Strength"])
     nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
     return mat
 
 
-def create_mesh_object(
-    name: str,
-    bm: bmesh.types.BMesh,
-    mat: bpy.types.Material,
-    collection: bpy.types.Collection,
-    smooth: bool = True,
-    auto_smooth_deg: float = 32.0,
-) -> bpy.types.Object:
+def make_crystal_mat(name: str):
+    """Layered cyan-to-sapphire sky-portal crystal shader (no white blowout)."""
+    mat = bpy.data.materials.new(name=name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    out.location = (550, 0)
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.location = (220, 0)
+
+    lw = nt.nodes.new("ShaderNodeLayerWeight")
+    lw.location = (-320, -40)
+    lw.inputs["Blend"].default_value = 0.42
+
+    mix_col = nt.nodes.new("ShaderNodeMixRGB")
+    mix_col.location = (-60, 80)
+    mix_col.inputs["Color1"].default_value = (0.08, 0.92, 1.00, 1.0)
+    mix_col.inputs["Color2"].default_value = (0.01, 0.28, 0.72, 1.0)
+
+    mix_str = nt.nodes.new("ShaderNodeMapRange")
+    mix_str.location = (-60, -140)
+    mix_str.clamp = True
+    mix_str.inputs["From Min"].default_value = 0.0
+    mix_str.inputs["From Max"].default_value = 1.0
+    mix_str.inputs["To Min"].default_value = 1.8
+    mix_str.inputs["To Max"].default_value = 0.7
+
+    _set_bsdf(bsdf, "Base Color", (0.015, 0.42, 0.82, 1.0))
+    _set_bsdf(bsdf, "Metallic", 0.12)
+    _set_bsdf(bsdf, "Roughness", 0.06)
+    _set_bsdf(bsdf, "Specular", 0.9)
+    _set_bsdf(bsdf, "Clearcoat", 1.0)
+    _set_bsdf(bsdf, "Clearcoat Roughness", 0.04)
+
+    nt.links.new(lw.outputs["Facing"], mix_col.inputs["Fac"])
+    nt.links.new(lw.outputs["Facing"], mix_str.inputs["Value"])
+    nt.links.new(mix_col.outputs["Color"], bsdf.inputs["Emission"])
+    nt.links.new(mix_str.outputs["Result"], bsdf.inputs["Emission Strength"])
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    return mat
+
+
+def build_materials():
+    return {
+        "basalt": make_pbr_mat(
+            "Mat_Basalt_Riser",
+            base_color=(0.026, 0.030, 0.038, 1.0),
+            metallic=0.04,
+            roughness=0.68,
+            specular=0.45,
+        ),
+        "slate": make_pbr_mat(
+            "Mat_Slate_Tread",
+            base_color=(0.095, 0.105, 0.122, 1.0),
+            metallic=0.05,
+            roughness=0.52,
+            specular=0.55,
+        ),
+        "stone_trim": make_pbr_mat(
+            "Mat_Stone_Trim",
+            base_color=(0.065, 0.072, 0.086, 1.0),
+            metallic=0.05,
+            roughness=0.56,
+            specular=0.52,
+        ),
+        "brass": make_pbr_mat(
+            "Mat_Antique_Brass",
+            base_color=(0.88, 0.65, 0.23, 1.0),
+            metallic=0.86,
+            roughness=0.28,
+            specular=0.65,
+        ),
+        "bronze": make_pbr_mat(
+            "Mat_Dark_Bronze",
+            base_color=(0.30, 0.21, 0.09, 1.0),
+            metallic=0.85,
+            roughness=0.36,
+            specular=0.55,
+        ),
+        "crystal": make_crystal_mat("Mat_SkyPortal_Crystal"),
+        "glow_cyan": make_pbr_mat(
+            "Mat_Glow_Cyan",
+            base_color=(0.00, 0.78, 1.00, 1.0),
+            roughness=0.18,
+            emission_color=(0.00, 0.78, 1.00),
+            emission_strength=1.8,
+        ),
+        "glow_amber": make_pbr_mat(
+            "Mat_Glow_Amber",
+            base_color=(1.00, 0.46, 0.02, 1.0),
+            roughness=0.18,
+            emission_color=(1.00, 0.46, 0.02),
+            emission_strength=1.8,
+        ),
+        "glow_relic": make_pbr_mat(
+            "Mat_Glow_Relic",
+            base_color=(0.74, 0.05, 0.98, 1.0),
+            roughness=0.18,
+            emission_color=(0.74, 0.05, 0.98),
+            emission_strength=1.8,
+        ),
+        "glow_gold": make_pbr_mat(
+            "Mat_Glow_Gold",
+            base_color=(1.00, 0.58, 0.08, 1.0),
+            roughness=0.16,
+            emission_color=(1.00, 0.58, 0.06),
+            emission_strength=2.2,
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# BMesh Geometry Helpers
+# ---------------------------------------------------------------------------
+def finish_mesh(bm: bmesh.types.BMesh, name: str, material, smooth: bool = False, auto_smooth_deg: float = 40.0):
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
     mesh = bpy.data.meshes.new(name)
     bm.to_mesh(mesh)
     bm.free()
-    obj = bpy.data.objects.new(name, mesh)
-    obj.data.materials.append(mat)
-    collection.objects.link(obj)
+
     if smooth:
-        set_smooth_with_auto_smooth(obj, auto_smooth_deg)
+        for p in mesh.polygons:
+            p.use_smooth = True
+        mesh.use_auto_smooth = True
+        mesh.auto_smooth_angle = math.radians(auto_smooth_deg)
     else:
-        set_flat(obj)
+        for p in mesh.polygons:
+            p.use_smooth = False
+
+    if material is not None:
+        mesh.materials.append(material)
+
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
     return obj
 
 
-# ---------------------------------------------------------------------------
-# Procedural BMesh Primitives (Strict non-overlapping, manifold, clean)
-# ---------------------------------------------------------------------------
-def add_revolved_profile(
-    bm: bmesh.types.BMesh,
-    profile_rz: list[tuple[float, float]],
-    segments: int = 32,
-    cap_bottom: bool = True,
-    cap_top: bool = True,
-    angle_offset: float = 0.0,
-    transform: Matrix | None = None,
-) -> None:
-    """Revolve an ordered (r, z) profile around local Z."""
-    rings = []
-    for r, z in profile_rz:
-        ring = []
-        for i in range(segments):
-            th = angle_offset + 2.0 * math.pi * i / segments
-            p = Vector((r * math.cos(th), r * math.sin(th), z))
-            if transform is not None:
-                p = transform @ p
-            ring.append(bm.verts.new(p))
-        rings.append(ring)
-
-    for k in range(len(rings) - 1):
-        r0, r1 = rings[k], rings[k + 1]
-        for i in range(segments):
-            ni = (i + 1) % segments
-            bm.faces.new((r0[i], r0[ni], r1[ni], r1[i]))
-
-    if cap_bottom and profile_rz[0][0] > 1e-5:
-        c = Vector((0.0, 0.0, profile_rz[0][1]))
-        if transform is not None:
-            c = transform @ c
-        cv = bm.verts.new(c)
-        r0 = rings[0]
-        for i in range(segments):
-            ni = (i + 1) % segments
-            bm.faces.new((r0[ni], r0[i], cv))
-
-    if cap_top and profile_rz[-1][0] > 1e-5:
-        c = Vector((0.0, 0.0, profile_rz[-1][1]))
-        if transform is not None:
-            c = transform @ c
-        cv = bm.verts.new(c)
-        rl = rings[-1]
-        for i in range(segments):
-            ni = (i + 1) % segments
-            bm.faces.new((rl[i], rl[ni], cv))
-
-
-def add_annulus(
-    bm: bmesh.types.BMesh,
-    r_in: float,
-    r_out: float,
-    z0: float,
-    z1: float,
-    segments: int = 64,
-    bevel: float = 0.0,
-    center: tuple[float, float] = (0.0, 0.0),
-) -> None:
-    """Solid closed annular ring (optional top outer/inner bevel)."""
-    cx, cy = center
-    if bevel > 0.0 and bevel * 2.2 < (r_out - r_in) and bevel < (z1 - z0):
-        profile = [
-            (r_in, z0),
-            (r_out, z0),
-            (r_out, z1 - bevel),
-            (r_out - bevel, z1),
-            (r_in + bevel, z1),
-            (r_in, z1 - bevel),
-        ]
-    else:
-        profile = [(r_in, z0), (r_out, z0), (r_out, z1), (r_in, z1)]
-
+def add_lathe(bm: bmesh.types.BMesh, profile: list[tuple[float, float]], segs: int,
+              angle_offset: float = 0.0, cap_bottom: bool = True, cap_top: bool = True,
+              center: tuple[float, float, float] = (0.0, 0.0, 0.0)):
+    """Revolve an (r, z) profile around local Z."""
+    cx, cy, cz = center
     rings = []
     for r, z in profile:
         ring = []
-        for i in range(segments):
-            th = 2.0 * math.pi * i / segments
-            ring.append(bm.verts.new((cx + r * math.cos(th), cy + r * math.sin(th), z)))
+        for i in range(segs):
+            a = angle_offset + (2.0 * math.pi * i) / segs
+            v = bm.verts.new((cx + r * math.cos(a), cy + r * math.sin(a), cz + z))
+            ring.append(v)
         rings.append(ring)
 
-    n = len(rings)
-    for k in range(n):
-        r0, r1 = rings[k], rings[(k + 1) % n]
-        for i in range(segments):
-            ni = (i + 1) % segments
+    for k in range(len(rings) - 1):
+        r0 = rings[k]
+        r1 = rings[k + 1]
+        for i in range(segs):
+            ni = (i + 1) % segs
             bm.faces.new((r0[i], r0[ni], r1[ni], r1[i]))
 
+    if cap_bottom and profile[0][0] > 1e-5:
+        bm.faces.new(list(reversed(rings[0])))
+    if cap_top and profile[-1][0] > 1e-5:
+        bm.faces.new(rings[-1])
 
-def add_profiled_ring(
-    bm: bmesh.types.BMesh,
-    radius: float,
-    profile_xy: list[tuple[float, float]],
-    segments: int = 56,
-    transform: Matrix | None = None,
-) -> None:
-    """Sweep a closed 2D (radial_offset, axial_offset) profile around a circle in local XY."""
+
+def add_annulus(bm: bmesh.types.BMesh, r_in: float, r_out: float, z0: float, z1: float,
+                segs: int = 64, angle_offset: float = 0.0, center=(0.0, 0.0)):
+    """Closed hollow cylinder / ring."""
+    cx, cy = center
+    bot_in, bot_out, top_in, top_out = [], [], [], []
+    for i in range(segs):
+        a = angle_offset + (2.0 * math.pi * i) / segs
+        ca, sa = math.cos(a), math.sin(a)
+        bot_in.append(bm.verts.new((cx + r_in * ca, cy + r_in * sa, z0)))
+        bot_out.append(bm.verts.new((cx + r_out * ca, cy + r_out * sa, z0)))
+        top_in.append(bm.verts.new((cx + r_in * ca, cy + r_in * sa, z1)))
+        top_out.append(bm.verts.new((cx + r_out * ca, cy + r_out * sa, z1)))
+
+    for i in range(segs):
+        ni = (i + 1) % segs
+        bm.faces.new((bot_out[i], bot_out[ni], top_out[ni], top_out[i]))
+        bm.faces.new((top_in[i], top_in[ni], bot_in[ni], bot_in[i]))
+        bm.faces.new((top_out[i], top_out[ni], top_in[ni], top_in[i]))
+        bm.faces.new((bot_in[i], bot_in[ni], bot_out[ni], bot_out[i]))
+
+
+def add_box_oriented(bm: bmesh.types.BMesh, p0: Vector, p1: Vector, width: float, height: float,
+                     up_hint: Vector = Vector((0.0, 0.0, 1.0))):
+    """Add a closed box spanning from p0 to p1 with rectangular cross-section (width x height)."""
+    axis = p1 - p0
+    if axis.length < 1e-6:
+        return
+    tangent = axis.normalized()
+    if abs(tangent.dot(up_hint)) > 0.98:
+        up_hint = Vector((1.0, 0.0, 0.0))
+    side = tangent.cross(up_hint).normalized()
+    up = side.cross(tangent).normalized()
+
+    hw = width * 0.5
+    hh = height * 0.5
+    offsets = [
+        -side * hw - up * hh,
+        side * hw - up * hh,
+        side * hw + up * hh,
+        -side * hw + up * hh,
+    ]
+    v0 = [bm.verts.new(p0 + o) for o in offsets]
+    v1 = [bm.verts.new(p1 + o) for o in offsets]
+
+    bm.faces.new(list(reversed(v0)))
+    bm.faces.new(v1)
+    for i in range(4):
+        ni = (i + 1) % 4
+        bm.faces.new((v0[i], v0[ni], v1[ni], v1[i]))
+
+
+def add_profile_ring(bm: bmesh.types.BMesh, radius: float, prof_pts: list[tuple[float, float]],
+                     segs: int = 48, xform: Matrix = Matrix.Identity(4)):
+    """Sweep a 2D closed profile (dr, dz) around a circle of given radius in XY plane, then apply xform."""
+    np = len(prof_pts)
     rings = []
-    for i in range(segments):
-        th = 2.0 * math.pi * i / segments
-        ct, st = math.cos(th), math.sin(th)
+    for i in range(segs):
+        a = (2.0 * math.pi * i) / segs
+        ca, sa = math.cos(a), math.sin(a)
         ring = []
-        for dr, dz in profile_xy:
-            rr = radius + dr
-            p = Vector((rr * ct, rr * st, dz))
-            if transform is not None:
-                p = transform @ p
+        for dr, dz in prof_pts:
+            r = radius + dr
+            p = xform @ Vector((r * ca, r * sa, dz))
             ring.append(bm.verts.new(p))
         rings.append(ring)
 
-    np_ = len(profile_xy)
-    for i in range(segments):
-        ni = (i + 1) % segments
-        r0, r1 = rings[i], rings[ni]
-        for k in range(np_):
-            nk = (k + 1) % np_
-            bm.faces.new((r0[k], r1[k], r1[nk], r0[nk]))
+    for i in range(segs):
+        ni = (i + 1) % segs
+        r0 = rings[i]
+        r1 = rings[ni]
+        for j in range(np):
+            nj = (j + 1) % np
+            bm.faces.new((r0[j], r1[j], r1[nj], r0[nj]))
 
 
-def add_beveled_rect_profile(hw: float, hh: float, ch: float) -> list[tuple[float, float]]:
+def chamfered_rect_profile(hw: float, hh: float, ch: float) -> list[tuple[float, float]]:
+    """8-point chamfered rectangle centered at (0, 0)."""
     return [
+        (-hw + ch, -hh),
         (hw - ch, -hh),
         (hw, -hh + ch),
         (hw, hh - ch),
@@ -301,813 +349,837 @@ def add_beveled_rect_profile(hw: float, hh: float, ch: float) -> list[tuple[floa
         (-hw + ch, hh),
         (-hw, hh - ch),
         (-hw, -hh + ch),
-        (-hw + ch, -hh),
     ]
 
 
-def add_box(
-    bm: bmesh.types.BMesh,
-    size_xyz: tuple[float, float, float],
-    transform: Matrix | None = None,
-) -> None:
-    sx, sy, sz = size_xyz
-    m = Matrix.Diagonal((sx, sy, sz, 1.0))
-    if transform is not None:
-        m = transform @ m
-    bmesh.ops.create_cube(bm, size=1.0, matrix=m)
-
-
-def add_rod_between(
-    bm: bmesh.types.BMesh,
-    p0: Vector,
-    p1: Vector,
-    r0: float,
-    r1: float,
-    segments: int = 12,
-    cap: bool = True,
-) -> None:
-    d = p1 - p0
-    length = d.length
-    if length < 1e-6:
+def add_cylinder_between(bm: bmesh.types.BMesh, p0: Vector, p1: Vector, r0: float, r1: float | None = None,
+                         segs: int = 16, cap0: bool = True, cap1: bool = True):
+    if r1 is None:
+        r1 = r0
+    axis = p1 - p0
+    if axis.length < 1e-6:
         return
-    z_axis = d.normalized()
-    ref = Vector((0.0, 0.0, 1.0)) if abs(z_axis.z) < 0.9 else Vector((1.0, 0.0, 0.0))
-    x_axis = ref.cross(z_axis).normalized()
-    y_axis = z_axis.cross(x_axis).normalized()
-    rot = Matrix((
-        (x_axis.x, y_axis.x, z_axis.x, p0.x),
-        (x_axis.y, y_axis.y, z_axis.y, p0.y),
-        (x_axis.z, y_axis.z, z_axis.z, p0.z),
-        (0.0, 0.0, 0.0, 1.0),
-    ))
-    add_revolved_profile(
-        bm,
-        [(r0, 0.0), (r1, length)],
-        segments=segments,
-        cap_bottom=cap,
-        cap_top=cap,
-        transform=rot,
-    )
+    z_dir = axis.normalized()
+    ref = Vector((0.0, 0.0, 1.0)) if abs(z_dir.z) < 0.95 else Vector((1.0, 0.0, 0.0))
+    x_dir = ref.cross(z_dir).normalized()
+    y_dir = z_dir.cross(x_dir).normalized()
+
+    ring0, ring1 = [], []
+    for i in range(segs):
+        a = (2.0 * math.pi * i) / segs
+        d = x_dir * math.cos(a) + y_dir * math.sin(a)
+        ring0.append(bm.verts.new(p0 + d * r0))
+        ring1.append(bm.verts.new(p1 + d * r1))
+
+    for i in range(segs):
+        ni = (i + 1) % segs
+        bm.faces.new((ring0[i], ring0[ni], ring1[ni], ring1[i]))
+    if cap0:
+        bm.faces.new(list(reversed(ring0)))
+    if cap1:
+        bm.faces.new(ring1)
 
 
-def add_bipyramid(
-    bm: bmesh.types.BMesh,
-    center: Vector,
-    radius: float,
-    half_height: float,
-    sides: int = 8,
-    angle_offset: float = 0.0,
-) -> None:
-    top_v = bm.verts.new(center + Vector((0.0, 0.0, half_height)))
-    bot_v = bm.verts.new(center - Vector((0.0, 0.0, half_height)))
-    ring = []
-    for i in range(sides):
-        th = angle_offset + 2.0 * math.pi * i / sides
-        ring.append(bm.verts.new(center + Vector((radius * math.cos(th), radius * math.sin(th), 0.0))))
-    for i in range(sides):
-        ni = (i + 1) % sides
-        bm.faces.new((ring[i], ring[ni], top_v))
-        bm.faces.new((ring[ni], ring[i], bot_v))
+def add_uv_sphere(bm: bmesh.types.BMesh, center: Vector, radius: float, segs: int = 16, rings: int = 10):
+    mat = Matrix.Translation(center)
+    bmesh.ops.create_uvsphere(bm, u_segments=segs, v_segments=rings, radius=radius, matrix=mat)
 
 
 # ---------------------------------------------------------------------------
-# Architectural Component Builders
+# Architectural Components
 # ---------------------------------------------------------------------------
-def build_dais_and_inlays(col, mat_basalt, mat_trim, mat_brass) -> None:
-    bm_stone = bmesh.new()
-    bm_trim = bmesh.new()
+def build_dais(mats: dict):
+    """3-tier 72-segment stepped dark basalt dais with medium-slate treads & warm brass fillet."""
+    segs = 72
+
+    # Deep basalt risers (separate non-overlapping tiers for crisp material contrast)
+    bm_basalt = bmesh.new()
+    # Tier 1 riser: R=4.85, z=-0.40..-0.295
+    add_lathe(bm_basalt, [(4.85, -0.40), (4.85, -0.295)], segs, cap_bottom=True, cap_top=False)
+    # Tier 2 riser: R=4.52, z=-0.275..-0.165
+    add_lathe(bm_basalt, [(4.52, -0.275), (4.52, -0.165)], segs, cap_bottom=False, cap_top=False)
+    # Tier 3 riser: R=4.20, z=-0.145..-0.056
+    add_lathe(bm_basalt, [(4.20, -0.145), (4.20, -0.056)], segs, cap_bottom=False, cap_top=False)
+    finish_mesh(bm_basalt, "Dais_Basalt_Risers", mats["basalt"], smooth=True, auto_smooth_deg=35.0)
+
+    # Medium-slate beveled treads / nosings and flat walkable top deck at z=0.0
+    bm_slate = bmesh.new()
+    # Tier 1 tread cap (with slight overhang nosing to R=4.865)
+    add_lathe(bm_slate, [(4.865, -0.295), (4.865, -0.275), (4.835, -0.260), (4.50, -0.260)], segs,
+              cap_bottom=False, cap_top=True)
+    # Tier 2 tread cap (with slight overhang nosing to R=4.535)
+    add_lathe(bm_slate, [(4.535, -0.165), (4.535, -0.145), (4.505, -0.130), (4.18, -0.130)], segs,
+              cap_bottom=False, cap_top=True)
+    # Tier 3 top deck walkable plate: crisp flat top at z = 0.0, bottom buried at z=-0.032 (zero Z-fight)
+    add_lathe(bm_slate, [(4.218, -0.032), (4.218, -0.004), (4.192, 0.0)], segs,
+              cap_bottom=True, cap_top=True)
+    finish_mesh(bm_slate, "Dais_Slate_Treads", mats["slate"], smooth=False)
+
+    # Warm-brass recessed accent fillet rim along the top dais step + inner sanctuary ring + compass spokes
     bm_brass = bmesh.new()
+    # Top-step accent fillet band (z=-0.058..-0.024, R=4.185..4.235)
+    add_annulus(bm_brass, 4.185, 4.235, -0.058, -0.024, segs=segs)
+    # Inner sanctuary brass ring (R = 2.27..2.35, z = -0.016..0.028)
+    add_annulus(bm_brass, 2.27, 2.35, -0.016, 0.028, segs=segs)
+    # Inner thin sanctuary collar (R = 1.56..1.62, z = -0.018..0.024)
+    add_annulus(bm_brass, 1.56, 1.62, -0.018, 0.024, segs=48)
 
-    # 3 crisp 64-segment dark basalt tiers (strictly non-overlapping Z/R ranges)
-    # Tier 0 (bottom): z = -0.40 .. -0.270
-    add_revolved_profile(bm_stone, [(DAIS_R_OUTER - 0.08, -0.40), (DAIS_R_OUTER - 0.08, -0.270)], segments=64, cap_top=True)
-    add_revolved_profile(
-        bm_trim,
-        [
-            (DAIS_R_OUTER - 0.076, -0.40),
-            (DAIS_R_OUTER, -0.40),
-            (DAIS_R_OUTER, -0.282),
-            (DAIS_R_OUTER - 0.016, -0.266),
-            (DAIS_R_OUTER - 0.076, -0.266),
-        ],
-        segments=64,
-        cap_bottom=False,
-        cap_top=False,
-    )
+    # Radial brass compass spokes cleanly terminating at button collars & pier plinths
+    # Spokes span z = -0.008..+0.022 (never coplanar with sanctuary rings or deck z=0.0)
+    button_targets = [
+        (-3.0, -1.9, 0.62),  # collar outer radius
+        (3.0, -1.9, 0.62),
+        (0.0, 3.7, 0.62),
+    ]
+    for bx, by, r_stop in button_targets:
+        vec = Vector((bx, by, 0.0))
+        d = vec.length
+        u = vec.normalized()
+        p0 = u * 2.345 + Vector((0.0, 0.0, 0.007))
+        p1 = u * (d - r_stop) + Vector((0.0, 0.0, 0.007))
+        add_box_oriented(bm_brass, p0, p1, width=0.075, height=0.030)
 
-    # Tier 1 (middle): z = -0.264 .. -0.135
-    add_revolved_profile(bm_stone, [(DAIS_R_MID - 0.08, -0.264), (DAIS_R_MID - 0.08, -0.135)], segments=64, cap_bottom=False, cap_top=True)
-    add_revolved_profile(
-        bm_trim,
-        [
-            (DAIS_R_MID - 0.076, -0.264),
-            (DAIS_R_MID, -0.264),
-            (DAIS_R_MID, -0.147),
-            (DAIS_R_MID - 0.016, -0.131),
-            (DAIS_R_MID - 0.076, -0.131),
-        ],
-        segments=64,
-        cap_bottom=False,
-        cap_top=False,
-    )
-
-    # Tier 2 (top walkable deck): main flat deck z = 0.000 up to R=4.465
-    add_revolved_profile(bm_stone, [(DAIS_R_TOP - 0.085, -0.129), (DAIS_R_TOP - 0.085, 0.000)], segments=64, cap_bottom=False, cap_top=True)
-    # Contrasting beveled lighter charcoal outer nosing rim (R=4.468..4.550, slight raised lip z=0.006)
-    add_revolved_profile(
-        bm_trim,
-        [
-            (DAIS_R_TOP - 0.082, -0.129),
-            (DAIS_R_TOP, -0.129),
-            (DAIS_R_TOP, -0.010),
-            (DAIS_R_TOP - 0.016, 0.006),
-            (DAIS_R_TOP - 0.082, 0.006),
-        ],
-        segments=64,
-        cap_bottom=False,
-        cap_top=False,
-    )
-
-    # Subtle dark stone plinth lip around pedestal base (non-overlapping, inner sanctuary edge)
-    add_annulus(bm_trim, 1.60, 1.72, 0.005, 0.022, segments=48, bevel=0.0, center=(0.0, 0.0))
-
-    # Inner sanctuary brass floor inlay ring (64 segments, completely inside pads & piers)
-    add_annulus(bm_brass, INLAY_R_IN, INLAY_R_OUT, 0.008, 0.016, segments=64, bevel=0.0)
-
-    # Radial inlaid brass compass spokes terminating cleanly at pad collar / pier plinth boundaries
-    for _, bx, by, _, _ in BUTTON_SPECS:
-        ang = math.atan2(by, bx)
-        dist = math.hypot(bx, by)
-        r_start = INLAY_R_OUT + 0.004
-        r_end = dist - 0.764  # outer collar of button pad is 0.76
-        if r_end > r_start + 0.02:
-            rm = 0.5 * (r_start + r_end)
-            length = r_end - r_start
-            t = Matrix.Translation((rm * math.cos(ang), rm * math.sin(ang), 0.011)) @ Euler((0.0, 0.0, ang)).to_matrix().to_4x4()
-            add_box(bm_brass, (length, 0.10, 0.006), t)
-
-    for deg in PIER_ANGLES_DEG:
+    # Pier spokes at 38, 142 deg (symmetrically flanking Astro_Relic on rear arc)
+    for deg in (38.0, 142.0):
         ang = math.radians(deg)
-        r_start = INLAY_R_OUT + 0.004
-        r_end = PIER_RADIUS - 0.375  # pier octagonal plinth radius is 0.37
-        rm = 0.5 * (r_start + r_end)
-        length = r_end - r_start
-        t = Matrix.Translation((rm * math.cos(ang), rm * math.sin(ang), 0.011)) @ Euler((0.0, 0.0, ang)).to_matrix().to_4x4()
-        add_box(bm_brass, (length, 0.088, 0.006), t)
+        u = Vector((math.cos(ang), math.sin(ang), 0.0))
+        p0 = u * 2.345 + Vector((0.0, 0.0, 0.007))
+        p1 = u * (4.10 - 0.44) + Vector((0.0, 0.0, 0.007))
+        add_box_oriented(bm_brass, p0, p1, width=0.065, height=0.028)
 
-    # Short inner compass tick bars pointing inward from inner sanctuary ring toward pedestal
-    for deg in [0.0, 60.0, 120.0, 180.0, 240.0, 300.0]:
+    # Subtle front cardinal pointer bar (short, clean, stays far from front pads)
+    add_box_oriented(
+        bm_brass,
+        Vector((0.0, -2.345, 0.007)),
+        Vector((0.0, -3.72, 0.007)),
+        width=0.075,
+        height=0.028,
+    )
+    finish_mesh(bm_brass, "Dais_Brass_Inlays", mats["brass"], smooth=True, auto_smooth_deg=35.0)
+
+    # Subtle raised stone masonry joint ribs across the outer deck (well clear of all pads & piers)
+    bm_ribs = bmesh.new()
+    rib_angles = [25.0, 155.0, 238.0, 302.0]
+    for deg in rib_angles:
         ang = math.radians(deg)
-        r_start = 1.725
-        r_end = INLAY_R_IN - 0.004
-        rm = 0.5 * (r_start + r_end)
-        length = r_end - r_start
-        t = Matrix.Translation((rm * math.cos(ang), rm * math.sin(ang), 0.011)) @ Euler((0.0, 0.0, ang)).to_matrix().to_4x4()
-        add_box(bm_brass, (length, 0.070, 0.006), t)
+        u = Vector((math.cos(ang), math.sin(ang), 0.0))
+        p0 = u * 2.355 + Vector((0.0, 0.0, 0.003))
+        p1 = u * 4.02 + Vector((0.0, 0.0, 0.003))
+        add_box_oriented(bm_ribs, p0, p1, width=0.055, height=0.018)
+    # 8 radial stone inlay ribs inside inner sanctuary (R=1.615..2.275)
+    for k in range(8):
+        ang = math.radians(k * 45.0)
+        u = Vector((math.cos(ang), math.sin(ang), 0.0))
+        p0 = u * 1.615 + Vector((0.0, 0.0, 0.003))
+        p1 = u * 2.275 + Vector((0.0, 0.0, 0.003))
+        add_box_oriented(bm_ribs, p0, p1, width=0.048, height=0.016)
+    finish_mesh(bm_ribs, "Dais_Masonry_Ribs", mats["stone_trim"], smooth=False)
 
-    create_mesh_object("Dais_Basalt", bm_stone, mat_basalt, col, smooth=True, auto_smooth_deg=32.0)
-    create_mesh_object("Dais_Trim", bm_trim, mat_trim, col, smooth=True, auto_smooth_deg=32.0)
-    create_mesh_object("Dais_Brass_Inlay", bm_brass, mat_brass, col, smooth=True, auto_smooth_deg=32.0)
 
-
-def build_button_pads(col, mat_brass, mat_basalt, mat_trim) -> None:
-    bm_brass = bmesh.new()
-    bm_dark = bmesh.new()
-    bm_trim = bmesh.new()
-
-    for bname, bx, by, emit_col, emit_str in BUTTON_SPECS:
-        # Outer beveled brass collar (R=0.662..0.760)
-        add_annulus(bm_brass, 0.662, 0.760, 0.006, 0.032, segments=32, bevel=0.007, center=(bx, by))
-        # Dark recessed stone channel (R=0.502..0.660)
-        add_annulus(bm_dark, 0.502, 0.660, 0.006, 0.016, segments=32, bevel=0.0, center=(bx, by))
-        # Dark inner medallion (R=0.142..0.358)
-        add_annulus(bm_trim, 0.142, 0.358, 0.006, 0.022, segments=32, bevel=0.0, center=(bx, by))
-        # Raised beveled brass center boss (R=0.0..0.140, z <= 0.044)
-        add_revolved_profile(
-            bm_brass,
-            [(0.140, 0.008), (0.140, 0.028), (0.112, 0.044), (0.045, 0.044)],
-            segments=24,
+def build_button_pads(mats: dict):
+    """Build 3 crisp walkable upgrade button pads at exact local coordinates."""
+    specs = [
+        ("Astro_Beam", -3.0, -1.9, mats["glow_cyan"]),
+        ("Astro_Ascend", 3.0, -1.9, mats["glow_amber"]),
+        ("Astro_Relic", 0.0, 3.7, mats["glow_relic"]),
+    ]
+    for name, bx, by, glow_mat in specs:
+        # Outer dark stone beveled collar (cap_bottom=False buried cleanly in deck to eliminate Z-fight)
+        bm_stone = bmesh.new()
+        add_lathe(
+            bm_stone,
+            [(0.64, -0.015), (0.64, 0.026), (0.58, 0.062), (0.48, 0.062), (0.46, 0.044)],
+            segs=24,
             cap_bottom=False,
-            transform=Matrix.Translation((bx, by, 0.0)),
+            cap_top=False,
+            center=(bx, by, 0.0),
         )
+        finish_mesh(bm_stone, f"{name}_Stone_Collar", mats["basalt"], smooth=True, auto_smooth_deg=42.0)
 
-        # Vivid glowing concentric accent ring (R=0.360..0.500)
+        # Warm brass bezel ring sitting cleanly inside collar lip
+        bm_brass = bmesh.new()
+        add_annulus(bm_brass, 0.44, 0.505, -0.010, 0.072, segs=24, center=(bx, by))
+        # 4 low cardinal bracket lugs around outer rim
+        for k in range(4):
+            ang = math.radians(k * 90.0 + 45.0)
+            u = Vector((math.cos(ang), math.sin(ang), 0.0))
+            p0 = Vector((bx, by, 0.032)) + u * 0.47
+            p1 = Vector((bx, by, 0.032)) + u * 0.65
+            add_box_oriented(bm_brass, p0, p1, width=0.10, height=0.048)
+        finish_mesh(bm_brass, f"{name}_Brass_Bezel", mats["brass"], smooth=True, auto_smooth_deg=40.0)
+
+        # Glowing saturated walkable pad disc (z=0.056, well above deck z=0.0)
         bm_glow = bmesh.new()
-        add_annulus(bm_glow, 0.360, 0.500, 0.009, 0.030, segments=32, bevel=0.005, center=(bx, by))
-        mat_glow = make_principled_mat(
-            f"Mat_Btn_{bname}",
-            base_color=emit_col,
-            roughness=0.16,
-            emission_color=emit_col,
-            emission_strength=emit_str,
+        add_lathe(
+            bm_glow,
+            [(0.435, -0.004), (0.435, 0.044), (0.40, 0.056)],
+            segs=24,
+            cap_bottom=False,
+            cap_top=True,
+            center=(bx, by, 0.0),
         )
-        create_mesh_object(f"Button_Glow_{bname}", bm_glow, mat_glow, col, smooth=True, auto_smooth_deg=45.0)
-
-    create_mesh_object("Buttons_Brass", bm_brass, mat_brass, col, smooth=True, auto_smooth_deg=32.0)
-    create_mesh_object("Buttons_Channel", bm_dark, mat_basalt, col, smooth=True, auto_smooth_deg=32.0)
-    create_mesh_object("Buttons_Medallion", bm_trim, mat_trim, col, smooth=True, auto_smooth_deg=32.0)
+        finish_mesh(bm_glow, f"{name}_Glow_Disc", glow_mat, smooth=True, auto_smooth_deg=45.0)
 
 
-def build_lantern_piers(col, mat_basalt, mat_trim, mat_brass, mat_gold_glow) -> None:
+def build_lantern_piers(mats: dict):
+    """2 grand sculpted chamfered octagonal stone-and-brass lantern piers at 38, 142 deg (R=4.10).
+    Cleanly flanks Astro_Relic on the rear arc with zero front-plaza or side-elevation overlap.
+    """
     bm_stone = bmesh.new()
     bm_trim = bmesh.new()
     bm_brass = bmesh.new()
     bm_glow = bmesh.new()
 
+    pier_angles_deg = (38.0, 142.0)
+    pier_r = 4.10
     oct_off = math.pi / 8.0
-    for deg in PIER_ANGLES_DEG:
+
+    for deg in pier_angles_deg:
         ang = math.radians(deg)
-        px = PIER_RADIUS * math.cos(ang)
-        py = PIER_RADIUS * math.sin(ang)
-        t = Matrix.Translation((px, py, 0.0)) @ Euler((0.0, 0.0, ang)).to_matrix().to_4x4()
+        px = pier_r * math.cos(ang)
+        py = pier_r * math.sin(ang)
+        base = Vector((px, py, 0.0))
 
-        # Chamfered octagonal stone plinth seated squarely inside R=4.47 flat deck
-        add_revolved_profile(
-            bm_trim,
-            [(0.370, 0.008), (0.370, 0.16), (0.335, 0.235)],
-            segments=8,
-            angle_offset=oct_off,
-            cap_bottom=False,
-            transform=t,
-        )
-        # Brass plinth collar molding
-        add_revolved_profile(
-            bm_brass,
-            [(0.320, 0.238), (0.320, 0.285), (0.285, 0.312)],
-            segments=8,
-            angle_offset=oct_off,
-            cap_bottom=False,
-            transform=t,
-        )
-        # Tapered octagonal basalt column
-        add_revolved_profile(
-            bm_stone,
-            [(0.260, 0.315), (0.236, 0.800), (0.210, 1.380)],
-            segments=8,
-            angle_offset=oct_off,
-            cap_bottom=False,
-            transform=t,
-        )
-        # Brass mid-band ring
-        add_revolved_profile(
-            bm_brass,
-            [(0.252, 0.785), (0.266, 0.815), (0.266, 0.855), (0.248, 0.880)],
-            segments=8,
-            angle_offset=oct_off,
-            cap_bottom=False,
-            cap_top=False,
-            transform=t,
-        )
-        # Turned brass capital molding
-        add_revolved_profile(
-            bm_brass,
-            [(0.222, 1.383), (0.295, 1.435), (0.330, 1.495), (0.330, 1.540), (0.282, 1.568)],
-            segments=8,
-            angle_offset=oct_off,
-            cap_bottom=False,
-            transform=t,
-        )
-        # 4 slender brass corner lantern struts (embedded slightly into capital/cap, cap=False -> 0 Z-fights)
+        # Sculpted chamfered octagonal stone plinth + tapered shaft + cornice
+        plinth_prof = [
+            (0.46, -0.020),
+            (0.46, 0.14),
+            (0.41, 0.20),
+            (0.36, 0.24),
+        ]
+        add_lathe(bm_stone, plinth_prof, segs=8, angle_offset=oct_off, cap_bottom=False, cap_top=True,
+                  center=(px, py, 0.0))
+
+        shaft_prof = [
+            (0.31, 0.22),
+            (0.28, 0.36),
+            (0.23, 1.32),
+            (0.26, 1.42),
+        ]
+        add_lathe(bm_trim, shaft_prof, segs=8, angle_offset=oct_off, cap_bottom=False, cap_top=False,
+                  center=(px, py, 0.0))
+
+        # Lantern stone sill cap
+        cap_prof = [
+            (0.34, 1.40),
+            (0.36, 1.47),
+            (0.31, 1.54),
+        ]
+        add_lathe(bm_stone, cap_prof, segs=8, angle_offset=oct_off, cap_bottom=True, cap_top=True,
+                  center=(px, py, 0.0))
+
+        # Smooth 24-segment brass base ring, mid collar, sill ring (non-coplanar, uncapped buried faces)
+        add_lathe(bm_brass, [(0.345, 0.245), (0.345, 0.295), (0.315, 0.315)], segs=24,
+                  cap_bottom=False, cap_top=False, center=(px, py, 0.0))
+        add_lathe(bm_brass, [(0.268, 0.86), (0.285, 0.90), (0.265, 0.94)], segs=24,
+                  cap_bottom=False, cap_top=False, center=(px, py, 0.0))
+        add_lathe(bm_brass, [(0.33, 1.525), (0.33, 1.585), (0.26, 1.605)], segs=24,
+                  cap_bottom=False, cap_top=True, center=(px, py, 0.0))
+
+        # 4 slender brass lantern cage mullions
         for k in range(4):
-            sa = ang + math.radians(45.0 + k * 90.0)
-            p0 = Vector((px + 0.175 * math.cos(sa), py + 0.175 * math.sin(sa), 1.555))
-            p1 = Vector((px + 0.175 * math.cos(sa), py + 0.175 * math.sin(sa), 1.998))
-            add_rod_between(bm_brass, p0, p1, 0.018, 0.016, segments=6, cap=False)
+            ma = ang + math.radians(k * 90.0 + 45.0)
+            u = Vector((math.cos(ma), math.sin(ma), 0.0))
+            p0 = base + u * 0.215 + Vector((0.0, 0.0, 1.58))
+            p1 = base + u * 0.215 + Vector((0.0, 0.0, 2.08))
+            add_cylinder_between(bm_brass, p0, p1, r0=0.022, r1=0.020, segs=8, cap0=False, cap1=False)
 
-        # Warm glowing gold crystal lantern finial
-        add_bipyramid(bm_glow, Vector((px, py, 1.775)), radius=0.122, half_height=0.175, sides=6, angle_offset=ang)
+        # Warm glowing octagonal lantern crystal core
+        glow_prof = [
+            (0.145, 1.595),
+            (0.165, 1.83),
+            (0.145, 2.075),
+        ]
+        add_lathe(bm_glow, glow_prof, segs=8, angle_offset=oct_off, cap_bottom=False, cap_top=False,
+                  center=(px, py, 0.0))
 
-        # Stepped brass pyramid lantern cap & tiny orb finial
-        add_revolved_profile(
-            bm_brass,
-            [(0.275, 1.985), (0.238, 2.025), (0.140, 2.115), (0.042, 2.195), (0.060, 2.240), (0.018, 2.295)],
-            segments=8,
-            angle_offset=oct_off,
-            transform=t,
-        )
+        # Clean tapered octagonal brass pyramid roof + simple vertical orb finial (NO diagonal prongs)
+        roof_prof = [
+            (0.36, 2.07),
+            (0.36, 2.115),
+            (0.28, 2.20),
+            (0.14, 2.38),
+            (0.055, 2.48),
+        ]
+        add_lathe(bm_brass, roof_prof, segs=24, cap_bottom=True, cap_top=True,
+                  center=(px, py, 0.0))
+        # Vertical finial stem + clean orb
+        add_cylinder_between(bm_brass, base + Vector((0.0, 0.0, 2.47)), base + Vector((0.0, 0.0, 2.63)),
+                             r0=0.028, r1=0.018, segs=12, cap0=False, cap1=False)
+        add_uv_sphere(bm_brass, base + Vector((0.0, 0.0, 2.675)), radius=0.062, segs=12, rings=8)
 
-    create_mesh_object("Piers_Basalt", bm_stone, mat_basalt, col, smooth=False)
-    create_mesh_object("Piers_Trim", bm_trim, mat_trim, col, smooth=False)
-    create_mesh_object("Piers_Brass", bm_brass, mat_brass, col, smooth=True, auto_smooth_deg=32.0)
-    create_mesh_object("Piers_Lantern_Glow", bm_glow, mat_gold_glow, col, smooth=False)
+    finish_mesh(bm_stone, "Lantern_Piers_Stone", mats["basalt"], smooth=False)
+    finish_mesh(bm_trim, "Lantern_Piers_Shafts", mats["slate"], smooth=False)
+    finish_mesh(bm_brass, "Lantern_Piers_Brass", mats["brass"], smooth=True, auto_smooth_deg=42.0)
+    finish_mesh(bm_glow, "Lantern_Piers_Glow", mats["glow_gold"], smooth=True, auto_smooth_deg=45.0)
 
 
-def build_pedestal_and_buttresses(col, mat_basalt, mat_trim, mat_brass) -> None:
+def _sweep_rectangular_loft(bm: bmesh.types.BMesh, points: list[Vector], widths: list[float],
+                            thicknesses: list[float], side_dir: Vector):
+    """Build ONE continuous welded BMesh loft along a smooth 3D curve (no kinks, no seams)."""
+    rings = []
+    n = len(points)
+    for i, p in enumerate(points):
+        if i == 0:
+            tangent = (points[1] - points[0]).normalized()
+        elif i == n - 1:
+            tangent = (points[-1] - points[-2]).normalized()
+        else:
+            tangent = (points[i + 1] - points[i - 1]).normalized()
+        normal = side_dir.cross(tangent).normalized()
+        hw = widths[i] * 0.5
+        ht = thicknesses[i] * 0.5
+        # 8-point beveled cross-section for crisp architectural highlights
+        ch = min(hw, ht) * 0.28
+        prof = [
+            (-hw + ch, -ht),
+            (hw - ch, -ht),
+            (hw, -ht + ch),
+            (hw, ht - ch),
+            (hw - ch, ht),
+            (-hw + ch, ht),
+            (-hw, ht - ch),
+            (-hw, -ht + ch),
+        ]
+        ring = [bm.verts.new(p + side_dir * u + normal * v) for u, v in prof]
+        rings.append(ring)
+
+    m = len(rings[0])
+    for i in range(n - 1):
+        r0 = rings[i]
+        r1 = rings[i + 1]
+        for j in range(m):
+            nj = (j + 1) % m
+            bm.faces.new((r0[j], r1[j], r1[nj], r0[nj]))
+
+    bm.faces.new(list(reversed(rings[0])))
+    bm.faces.new(rings[-1])
+
+
+def build_pedestal_and_buttresses(mats: dict):
+    """Waisted octagonal stone & 24-segment brass pedestal (z=0..2.35) + 3 continuous welded flying buttresses."""
+    oct_off = math.pi / 8.0
+
+    # Stone pedestal core & base plinth (single continuous welded lathe -> zero internal coplanar caps)
     bm_stone = bmesh.new()
-    bm_trim = bmesh.new()
+    ped_prof = [
+        (1.48, -0.020),
+        (1.48, 0.18),
+        (1.36, 0.28),
+        (1.16, 0.34),
+        (1.06, 0.36),
+        (0.84, 0.90),
+        (0.76, 1.38),
+        (0.88, 1.92),
+        (1.04, 2.22),
+    ]
+    add_lathe(bm_stone, ped_prof, segs=8, angle_offset=oct_off, cap_bottom=False, cap_top=True)
+    finish_mesh(bm_stone, "Pedestal_Stone_Body", mats["basalt"], smooth=False)
+
+    # Smooth 24-segment brass rings, waist collar, capital, and neck cradle up to outer meridian hub (z=2.65)
     bm_brass = bmesh.new()
+    brass_base = [(1.22, 0.31), (1.22, 0.39), (1.02, 0.44)]
+    add_lathe(bm_brass, brass_base, segs=24, cap_bottom=False, cap_top=False)
 
-    oct_off = math.pi / 8.0
+    brass_waist = [(0.86, 1.24), (0.94, 1.34), (0.94, 1.42), (0.86, 1.52)]
+    add_lathe(bm_brass, brass_waist, segs=24, cap_bottom=False, cap_top=False)
 
-    # Stepped octagonal basalt base
-    add_revolved_profile(
-        bm_trim,
-        [(1.56, 0.004), (1.56, 0.17), (1.42, 0.25)],
-        segments=8,
-        angle_offset=oct_off,
-    )
-    add_revolved_profile(
-        bm_stone,
-        [(1.36, 0.254), (1.36, 0.44), (1.18, 0.56)],
-        segments=8,
-        angle_offset=oct_off,
-    )
-    # Brass base trim collar
-    add_revolved_profile(
-        bm_brass,
-        [(1.21, 0.564), (1.23, 0.615), (1.06, 0.680)],
-        segments=16,
-    )
-    # Waisted octagonal stone shaft
-    add_revolved_profile(
-        bm_stone,
-        [
-            (0.98, 0.684),
-            (0.84, 0.960),
-            (0.72, 1.260),
-            (0.76, 1.560),
-            (0.92, 1.880),
-        ],
-        segments=8,
-        angle_offset=oct_off,
-    )
-    # Brass waist molding belt
-    add_revolved_profile(
-        bm_brass,
-        [(0.77, 1.215), (0.83, 1.245), (0.83, 1.295), (0.77, 1.325)],
-        segments=16,
-    )
-    # Broad stepped octagonal stone & brass capital (z = 1.884 .. 2.350)
-    add_revolved_profile(
-        bm_trim,
-        [(0.98, 1.884), (1.14, 2.020), (1.18, 2.180), (1.12, 2.260)],
-        segments=8,
-        angle_offset=oct_off,
-    )
-    add_revolved_profile(
-        bm_brass,
-        [(1.16, 2.264), (1.18, 2.305), (1.04, 2.352)],
-        segments=24,
-    )
+    brass_cap = [
+        (1.06, 2.18),
+        (1.18, 2.26),
+        (1.18, 2.36),
+        (0.92, 2.46),
+        (0.56, 2.52),
+        (0.46, 2.66),
+        (0.36, 2.74),
+    ]
+    add_lathe(bm_brass, brass_cap, segs=24, cap_bottom=True, cap_top=True)
+    finish_mesh(bm_brass, "Pedestal_Brass_Trim", mats["brass"], smooth=True, auto_smooth_deg=40.0)
 
-    # 3 Sweeping arched stone-and-brass flying buttresses at 30, 150, 270 deg (strictly inside R=2.27!)
-    for deg in PIER_ANGLES_DEG:
+    # 3 sweeping arched flying buttresses at 30, 150, 270 deg (strictly inside R = 2.20 < 2.27)
+    bm_bstone = bmesh.new()
+    bm_bbrass = bmesh.new()
+
+    steps = 12
+    for deg in (30.0, 150.0, 270.0):
         ang = math.radians(deg)
-        ca, sa = math.cos(ang), math.sin(ang)
-        t_foot = Matrix.Translation((1.96 * ca, 1.96 * sa, 0.0)) @ Euler((0.0, 0.0, ang)).to_matrix().to_4x4()
-        # Buttress foot plinth (outer radius 1.96 + 0.24 = 2.20 < 2.27 inner inlay!)
-        add_revolved_profile(
-            bm_trim,
-            [(0.24, 0.004), (0.24, 0.14), (0.19, 0.22)],
-            segments=8,
-            angle_offset=oct_off,
-            transform=t_foot,
+        rad = Vector((math.cos(ang), math.sin(ang), 0.0))
+        side = Vector((-math.sin(ang), math.cos(ang), 0.0))
+
+        # Seated stone footing block on deck (R ~ 1.88..2.18, z=-0.02..0.28)
+        add_box_oriented(
+            bm_bstone,
+            rad * 1.98 + Vector((0.0, 0.0, -0.02)),
+            rad * 1.98 + Vector((0.0, 0.0, 0.30)),
+            width=0.38,
+            height=0.40,
+            up_hint=rad,
         )
-        # Sweeping arch curve points (stone core + brass spine)
-        steps = 8
-        pts_stone = []
-        pts_brass = []
-        for s in range(steps + 1):
-            u = s / steps
-            r_s = 1.96 * (1.0 - u) + 0.88 * u + 0.22 * math.sin(math.pi * u)
-            z_s = 0.20 * (1.0 - u) + 2.08 * u + 0.34 * math.sin(math.pi * u)
-            pts_stone.append(Vector((r_s * ca, r_s * sa, z_s)))
-            r_b = r_s + 0.075
-            z_b = z_s + 0.065
-            pts_brass.append(Vector((r_b * ca, r_b * sa, z_b)))
-
-        for s in range(steps):
-            r_thick = 0.115 * (1.0 - 0.22 * (s / steps))
-            add_rod_between(bm_stone, pts_stone[s], pts_stone[s + 1], r_thick, r_thick * 0.96, segments=6, cap=False)
-            add_rod_between(bm_brass, pts_brass[s], pts_brass[s + 1], 0.042, 0.039, segments=6, cap=False)
-
-        # Anchor collar at top where buttress meets pedestal capital
-        add_rod_between(
-            bm_brass,
-            Vector((0.86 * ca, 0.86 * sa, 2.02)),
-            Vector((1.06 * ca, 1.06 * sa, 2.16)),
-            0.095,
-            0.075,
-            segments=8,
+        # Footing brass collar cap
+        add_box_oriented(
+            bm_bbrass,
+            rad * 1.98 + Vector((0.0, 0.0, 0.28)),
+            rad * 1.98 + Vector((0.0, 0.0, 0.34)),
+            width=0.42,
+            height=0.44,
+            up_hint=rad,
         )
 
-    create_mesh_object("Pedestal_Basalt", bm_stone, mat_basalt, col, smooth=False)
-    create_mesh_object("Pedestal_Trim", bm_trim, mat_trim, col, smooth=False)
-    create_mesh_object("Pedestal_Brass", bm_brass, mat_brass, col, smooth=True, auto_smooth_deg=32.0)
+        # Cubic Bezier arch from deck footing (R=2.04, z=0.18) up to pedestal shoulder (R=0.90, z=2.14)
+        p0 = rad * 2.04 + Vector((0.0, 0.0, 0.16))
+        p1 = rad * 1.98 + Vector((0.0, 0.0, 1.32))
+        p2 = rad * 1.48 + Vector((0.0, 0.0, 2.08))
+        p3 = rad * 0.86 + Vector((0.0, 0.0, 2.12))
+
+        pts_stone, w_stone, t_stone = [], [], []
+        pts_spine, w_spine, t_spine = [], [], []
+        for i in range(steps + 1):
+            t = i / steps
+            mt = 1.0 - t
+            pt = (mt ** 3) * p0 + 3 * (mt ** 2) * t * p1 + 3 * mt * (t ** 2) * p2 + (t ** 3) * p3
+            # Derivative for outer normal direction
+            dp = (
+                3 * (mt ** 2) * (p1 - p0)
+                + 6 * mt * t * (p2 - p1)
+                + 3 * (t ** 2) * (p3 - p2)
+            ).normalized()
+            out_n = side.cross(dp).normalized()
+            if out_n.dot(rad) < 0:
+                out_n = -out_n
+
+            taper = 1.0 - 0.22 * t
+            pts_stone.append(pt)
+            w_stone.append(0.28 * taper)
+            t_stone.append(0.26 * taper)
+
+            # Outer brass spine rides cleanly outside the stone extrados
+            pts_spine.append(pt + out_n * (0.145 * taper))
+            w_spine.append(0.115 * taper)
+            t_spine.append(0.085 * taper)
+
+        _sweep_rectangular_loft(bm_bstone, pts_stone, w_stone, t_stone, side)
+        _sweep_rectangular_loft(bm_bbrass, pts_spine, w_spine, t_spine, side)
+
+    finish_mesh(bm_bstone, "Flying_Buttresses_Stone", mats["slate"], smooth=True, auto_smooth_deg=40.0)
+    finish_mesh(bm_bbrass, "Flying_Buttresses_Brass", mats["brass"], smooth=True, auto_smooth_deg=40.0)
 
 
-def build_armillary_and_beacon(col, mat_brass, mat_crystal, mat_gold_glow) -> None:
+def build_armillary_astrolabe(mats: dict):
+    """3 grand, 100% bolted interlocked armillary rings (z_center=5.35, z_max=9.50).
+    Zero floating parts: every ring, hub, axle, spoke arm, belt, and crystal is mechanically pinned.
+    """
+    zc = 5.35
+    center = Vector((0.0, 0.0, zc))
     bm_brass = bmesh.new()
+    bm_bronze = bmesh.new()
     bm_crystal = bmesh.new()
-    bm_gold = bmesh.new()
+    bm_glow = bmesh.new()
 
-    c = ASTROLABE_CENTER
+    # 1. Outer primary meridian ring (R = 2.70, XZ plane, 0 deg -> zero top-down parallax on pads)
+    rot_xz = Matrix.Translation(center) @ Matrix.Rotation(math.pi * 0.5, 4, "X")
+    prof_outer = chamfered_rect_profile(hw=0.115, hh=0.145, ch=0.032)
+    add_profile_ring(bm_brass, radius=2.70, prof_pts=prof_outer, segs=48, xform=rot_xz)
 
-    # 1. Heavy turned brass gimbal cradle bolted to pedestal top (z = 2.354 .. 2.75)
-    add_revolved_profile(
-        bm_brass,
-        [
-            (0.86, 2.354),
-            (0.86, 2.430),
-            (0.68, 2.495),
-            (0.54, 2.585),
-            (0.46, 2.665),
-            (0.52, 2.710),
-            (0.40, 2.765),
-            (0.26, 2.860),
-            (0.22, 3.040),
-        ],
-        segments=32,
-    )
+    # Subtle radial bronze degree lugs on outer meridian (12 ticks)
+    for k in range(12):
+        a = math.radians(k * 30.0)
+        if abs(math.cos(a)) < 0.08:
+            continue  # polar hubs live here
+        d = Vector((math.cos(a), 0.0, math.sin(a)))
+        p0 = center + d * 2.57
+        p1 = center + d * 2.86
+        add_box_oriented(bm_bronze, p0, p1, width=0.10, height=0.075, up_hint=Vector((0.0, 1.0, 0.0)))
 
-    # 2. Outer primary meridian ring (R = 2.70) aligned along X-axis (XZ plane, y=0)
-    # Rotating local XY circle by +90 deg around X maps XY -> XZ plane.
-    m_outer = Matrix.Translation(c) @ Euler((math.pi / 2.0, 0.0, 0.0)).to_matrix().to_4x4()
-    prof_outer = add_beveled_rect_profile(hw=0.095, hh=0.115, ch=0.025)
-    add_profiled_ring(bm_brass, R_OUTER_MERIDIAN, prof_outer, segments=48, transform=m_outer)
+    # 2. Secondary orthogonal meridian ring (R = 2.30, YZ plane, 90 deg)
+    rot_yz = Matrix.Translation(center) @ Matrix.Rotation(math.pi * 0.5, 4, "Y")
+    prof_sec = chamfered_rect_profile(hw=0.098, hh=0.125, ch=0.028)
+    add_profile_ring(bm_brass, radius=2.30, prof_pts=prof_sec, segs=44, xform=rot_yz)
 
-    # 12 brass degree tick bosses around outer meridian ring
-    for i in range(12):
-        th = 2.0 * math.pi * i / 12.0
-        # Skip bottom (270 deg) and top (90 deg) where cradle & beacon spire bolt in
-        if i in (3, 9):
-            continue
-        p_local = Vector(((R_OUTER_MERIDIAN + 0.11) * math.cos(th), (R_OUTER_MERIDIAN + 0.11) * math.sin(th), 0.0))
-        p_world = m_outer @ p_local
-        m_boss = (
-            Matrix.Translation(p_world)
-            @ Euler((math.pi / 2.0, 0.0, 0.0)).to_matrix().to_4x4()
-            @ Euler((0.0, 0.0, th)).to_matrix().to_4x4()
-        )
-        add_box(bm_brass, (0.09, 0.08, 0.25), m_boss)
-
-    # 3. Secondary orthogonal meridian ring (R = 2.32) aligned along Y-axis (YZ plane, x=0)
-    # Rotating local XY circle by +90 deg around Y maps XY -> YZ plane.
-    m_second = Matrix.Translation(c) @ Euler((0.0, math.pi / 2.0, 0.0)).to_matrix().to_4x4()
-    prof_second = add_beveled_rect_profile(hw=0.082, hh=0.096, ch=0.022)
-    add_profiled_ring(bm_brass, R_SECOND_MERIDIAN, prof_second, segments=44, transform=m_second)
-
-    # Sturdy turned brass collar hubs bridging outer meridian (z=5.35+-2.70) to secondary meridian (z=5.35+-2.32)
-    add_rod_between(bm_brass, Vector((0.0, 0.0, c.z - R_OUTER_MERIDIAN - 0.06)), Vector((0.0, 0.0, c.z - R_SECOND_MERIDIAN + 0.08)), 0.155, 0.135, segments=12)
-    add_rod_between(bm_brass, Vector((0.0, 0.0, c.z + R_SECOND_MERIDIAN - 0.08)), Vector((0.0, 0.0, c.z + R_OUTER_MERIDIAN + 0.06)), 0.135, 0.165, segments=12)
-
-    # 4. Tilted ecliptic band (R = 1.98, tilted 28 deg around Y-axis)
-    # Intersects YZ plane cleanly at (0, +-1.98, c.z) -> physically bolted to secondary meridian!
-    e_ecl = Euler((0.0, math.radians(ECLIPTIC_TILT_DEG), 0.0))
-    m_ecl = Matrix.Translation(c) @ e_ecl.to_matrix().to_4x4()
-    prof_ecl = add_beveled_rect_profile(hw=0.068, hh=0.105, ch=0.020)
-    add_profiled_ring(bm_brass, R_ECLIPTIC, prof_ecl, segments=40, transform=m_ecl)
-
-    # Two chunky brass pivot axle housings & bolt collars pinning ecliptic to secondary meridian along +-Y
-    for sgn in (-1.0, 1.0):
-        p_in = Vector((0.0, sgn * (R_ECLIPTIC - 0.04), c.z))
-        p_out = Vector((0.0, sgn * (R_SECOND_MERIDIAN + 0.08), c.z))
-        add_rod_between(bm_brass, p_in, p_out, 0.115, 0.115, segments=10)
-        p_c0 = Vector((0.0, sgn * (R_ECLIPTIC + 0.07), c.z))
-        p_c1 = Vector((0.0, sgn * (R_ECLIPTIC + 0.14), c.z))
-        add_rod_between(bm_brass, p_c0, p_c1, 0.145, 0.145, segments=10)
-
-    # 12 delicate rune tick bosses on outer rim of ecliptic band
-    for i in range(12):
-        if i in (0, 3, 6, 9):
-            continue
-        th = 2.0 * math.pi * i / 12.0
-        p_local = Vector(((R_ECLIPTIC + 0.08) * math.cos(th), (R_ECLIPTIC + 0.08) * math.sin(th), 0.0))
-        m_boss = m_ecl @ Matrix.Translation(p_local) @ Euler((0.0, 0.0, th)).to_matrix().to_4x4()
-        add_box(bm_brass, (0.065, 0.055, 0.16), m_boss)
-
-    # 5. Inner gimbal ring (R = 1.52, rotated 55 deg around ecliptic's local X-axis)
-    # Pinned to ecliptic band cleanly along ecliptic's local +-X axis!
-    m_inner = m_ecl @ Euler((math.radians(INNER_TILT_DEG), 0.0, 0.0)).to_matrix().to_4x4()
-    prof_inner = add_beveled_rect_profile(hw=0.058, hh=0.068, ch=0.016)
-    add_profiled_ring(bm_brass, R_INNER_GIMBAL, prof_inner, segments=36, transform=m_inner)
-
-    # Two orthogonal brass pivot bearings pinning inner gimbal ring to ecliptic band
-    for sgn in (-1.0, 1.0):
-        p_in = m_ecl @ Vector((sgn * (R_INNER_GIMBAL - 0.04), 0.0, 0.0))
-        p_out = m_ecl @ Vector((sgn * (R_ECLIPTIC + 0.05), 0.0, 0.0))
-        add_rod_between(bm_brass, p_in, p_out, 0.082, 0.082, segments=8)
-        p_c0 = m_ecl @ Vector((sgn * (R_INNER_GIMBAL + 0.06), 0.0, 0.0))
-        p_c1 = m_ecl @ Vector((sgn * (R_INNER_GIMBAL + 0.13), 0.0, 0.0))
-        add_rod_between(bm_brass, p_c0, p_c1, 0.112, 0.112, segments=8)
-
-    # 6. Central vertical brass emitter spindle (continuous cradle -> crystal -> beacon spire)
-    add_rod_between(bm_brass, Vector((0.0, 0.0, 2.75)), Vector((0.0, 0.0, 4.30)), 0.072, 0.058, segments=12, cap=False)
-    add_rod_between(bm_brass, Vector((0.0, 0.0, 6.40)), Vector((0.0, 0.0, 8.32)), 0.058, 0.072, segments=12, cap=False)
-
-    # Lower & upper polar crystal mounting hubs + 4 curved claws each
-    for z_hub, z_tip, sgn in [(4.30, 4.92, 1.0), (6.40, 5.78, -1.0)]:
-        add_revolved_profile(
+    # Heavy turned polar collar hubs bolting outer & secondary meridian rings together at BOTH poles
+    for sign in (-1.0, 1.0):
+        z_out = zc + sign * 2.70
+        z_in = zc + sign * 2.30
+        p_a = Vector((0.0, 0.0, z_in - sign * 0.14))
+        p_b = Vector((0.0, 0.0, z_out + sign * 0.16))
+        add_cylinder_between(bm_bronze, p_a, p_b, r0=0.185, r1=0.165, segs=16)
+        # Flanged collars on both rings
+        add_cylinder_between(
             bm_brass,
-            [(0.18, z_hub - 0.08 * sgn), (0.24, z_hub), (0.16, z_hub + 0.10 * sgn)],
-            segments=12,
+            Vector((0.0, 0.0, z_out - sign * 0.13)),
+            Vector((0.0, 0.0, z_out + sign * 0.13)),
+            r0=0.26,
+            r1=0.22,
+            segs=16,
         )
-        for k in range(4):
-            ca = math.radians(45.0 + k * 90.0)
-            p0 = Vector((0.14 * math.cos(ca), 0.14 * math.sin(ca), z_hub + 0.02 * sgn))
-            pm = Vector((0.52 * math.cos(ca), 0.52 * math.sin(ca), z_hub + 0.24 * sgn))
-            p1 = Vector((0.46 * math.cos(ca), 0.46 * math.sin(ca), z_tip))
-            add_rod_between(bm_brass, p0, pm, 0.036, 0.030, segments=6, cap=False)
-            add_rod_between(bm_brass, pm, p1, 0.030, 0.018, segments=6, cap=False)
+        add_cylinder_between(
+            bm_brass,
+            Vector((0.0, 0.0, z_in - sign * 0.11)),
+            Vector((0.0, 0.0, z_in + sign * 0.11)),
+            r0=0.24,
+            r1=0.20,
+            segs=16,
+        )
 
-    # 7. Radiant Sky-Portal Crystal Core (faceted octagonal bipyramid)
-    add_bipyramid(bm_crystal, c, radius=0.72, half_height=1.15, sides=8, angle_offset=math.pi / 8.0)
+    # 3. Tilted ecliptic ring (R = 1.92, tilted 28 deg around Y-axis)
+    rot_ecl_mat = Matrix.Rotation(math.radians(28.0), 4, "Y")
+    xform_ecl = Matrix.Translation(center) @ rot_ecl_mat
+    prof_ecl = chamfered_rect_profile(hw=0.088, hh=0.120, ch=0.025)
+    add_profile_ring(bm_brass, radius=1.92, prof_pts=prof_ecl, segs=44, xform=xform_ecl)
 
-    # Warm sculpted antique-gold metallic equatorial filigree belt wrapping the crystal core
-    prof_belt = add_beveled_rect_profile(hw=0.045, hh=0.072, ch=0.014)
-    add_profiled_ring(bm_brass, 0.77, prof_belt, segments=24, transform=Matrix.Translation(c))
-    for k in range(8):
-        ka = 2.0 * math.pi * k / 8.0
-        p0 = Vector((0.77 * math.cos(ka), 0.77 * math.sin(ka), c.z))
-        m_p = Matrix.Translation(p0) @ Euler((0.0, 0.0, ka)).to_matrix().to_4x4() @ Euler((math.pi / 4.0, 0.0, 0.0)).to_matrix().to_4x4()
-        add_box(bm_brass, (0.088, 0.078, 0.17), m_p)
+    # TWO chunky brass trunnion axles & stepped bolted bearing flanges pinning ecliptic to secondary meridian
+    # centered at (0, +-2.10, 5.35)
+    for sign in (-1.0, 1.0):
+        y_in = sign * 1.90
+        y_out = sign * 2.32
+        add_cylinder_between(
+            bm_brass,
+            Vector((0.0, y_in, zc)),
+            Vector((0.0, y_out, zc)),
+            r0=0.115,
+            r1=0.115,
+            segs=16,
+        )
+        # Stepped bearing flanges at ecliptic joint (y ~ +-1.92) and secondary meridian joint (y ~ +-2.30)
+        add_cylinder_between(
+            bm_bronze,
+            Vector((0.0, sign * 1.84, zc)),
+            Vector((0.0, sign * 2.00, zc)),
+            r0=0.175,
+            r1=0.175,
+            segs=16,
+        )
+        add_cylinder_between(
+            bm_bronze,
+            Vector((0.0, sign * 2.22, zc)),
+            Vector((0.0, sign * 2.38, zc)),
+            r0=0.185,
+            r1=0.185,
+            segs=16,
+        )
 
-    # 8. Crowned Sky-Portal beacon spire (z = 8.05 .. 9.50)
-    add_revolved_profile(
-        bm_brass,
-        [(0.28, 7.98), (0.34, 8.08), (0.34, 8.20), (0.22, 8.32), (0.14, 8.46)],
-        segments=20,
+    # TWO radial brass spoke arms bracing ecliptic ring inward to central crystal equatorial belt (R = 0.78)
+    # along the ecliptic's local +-X axis
+    for sign in (-1.0, 1.0):
+        p_in = xform_ecl @ Vector((sign * 0.74, 0.0, 0.0))
+        p_out = xform_ecl @ Vector((sign * 1.94, 0.0, 0.0))
+        add_cylinder_between(bm_brass, p_in, p_out, r0=0.072, r1=0.088, segs=16)
+        # Mid-span decorative collar ring
+        add_cylinder_between(
+            bm_bronze,
+            xform_ecl @ Vector((sign * 1.28, 0.0, 0.0)),
+            xform_ecl @ Vector((sign * 1.38, 0.0, 0.0)),
+            r0=0.112,
+            r1=0.112,
+            segs=16,
+        )
+        # Stepped bearing flanges at belt end (R=0.78) and ecliptic ring end (R=1.92)
+        add_cylinder_between(
+            bm_bronze,
+            xform_ecl @ Vector((sign * 0.72, 0.0, 0.0)),
+            xform_ecl @ Vector((sign * 0.87, 0.0, 0.0)),
+            r0=0.128,
+            r1=0.118,
+            segs=16,
+        )
+        add_cylinder_between(
+            bm_bronze,
+            xform_ecl @ Vector((sign * 1.80, 0.0, 0.0)),
+            xform_ecl @ Vector((sign * 1.98, 0.0, 0.0)),
+            r0=0.155,
+            r1=0.165,
+            segs=16,
+        )
+
+    # 4. Continuous vertical emitter spindle connecting bottom hub (z=2.65) -> core -> top hub (z=8.05)
+    add_cylinder_between(
+        bm_bronze,
+        Vector((0.0, 0.0, 2.65)),
+        Vector((0.0, 0.0, zc - 1.06)),
+        r0=0.088,
+        r1=0.072,
+        segs=14,
     )
-    # 4 flaring crown prongs framing the warm glowing gold beacon orb at z = 8.92
-    for k in range(4):
-        ka = math.radians(k * 90.0)
-        p0 = Vector((0.22 * math.cos(ka), 0.22 * math.sin(ka), 8.22))
-        pm = Vector((0.40 * math.cos(ka), 0.40 * math.sin(ka), 8.68))
-        p1 = Vector((0.22 * math.cos(ka), 0.22 * math.sin(ka), 9.16))
-        add_rod_between(bm_brass, p0, pm, 0.036, 0.028, segments=6, cap=False)
-        add_rod_between(bm_brass, pm, p1, 0.028, 0.016, segments=6, cap=False)
-
-    # Warm glowing gold top beacon orb
-    bmesh.ops.create_icosphere(
-        bm_gold,
-        subdivisions=2,
-        radius=0.23,
-        matrix=Matrix.Translation((0.0, 0.0, 8.92)),
+    add_cylinder_between(
+        bm_bronze,
+        Vector((0.0, 0.0, zc + 1.06)),
+        Vector((0.0, 0.0, 8.05)),
+        r0=0.072,
+        r1=0.088,
+        segs=14,
     )
 
-    # Slender tapered brass finial needle rising to z = 9.50 (embedded cleanly at z=8.42, cap=False -> 0 Z-fights)
-    add_rod_between(bm_brass, Vector((0.0, 0.0, 8.42)), Vector((0.0, 0.0, 9.50)), 0.048, 0.008, segments=10, cap=False)
+    # 5. Multi-tiered 10-sided faceted quartz gem prism crystal core at (0, 0, 5.35)
+    # Sharp lower pavilion, faceted waist band, tapered upper crown + twin pointed apexes
+    crystal_prof = [
+        (0.014, -1.08),
+        (0.32, -0.66),
+        (0.62, -0.26),
+        (0.75, -0.10),
+        (0.75, 0.10),
+        (0.62, 0.26),
+        (0.32, 0.66),
+        (0.014, 1.08),
+    ]
+    add_lathe(bm_crystal, crystal_prof, segs=10, angle_offset=math.pi / 10.0, center=(0.0, 0.0, zc))
 
-    create_mesh_object("Armillary_Brass", bm_brass, mat_brass, col, smooth=True, auto_smooth_deg=32.0)
-    create_mesh_object("Crystal_Core", bm_crystal, mat_crystal, col, smooth=False)
-    create_mesh_object("Beacon_Gold_Glow", bm_gold, mat_gold_glow, col, smooth=True, auto_smooth_deg=45.0)
+    # Sculpted warm-gold filigree equatorial belt (R = 0.78) hugging the crystal waist
+    belt_prof = chamfered_rect_profile(hw=0.056, hh=0.082, ch=0.018)
+    add_profile_ring(bm_brass, radius=0.78, prof_pts=belt_prof, segs=32, xform=xform_ecl)
+    # Upper & lower polar brass claws cradling crystal tips
+    for sign in (-1.0, 1.0):
+        # Hub collar
+        add_cylinder_between(
+            bm_brass,
+            Vector((0.0, 0.0, zc + sign * 1.04)),
+            Vector((0.0, 0.0, zc + sign * 1.22)),
+            r0=0.15,
+            r1=0.115,
+            segs=14,
+        )
+        for k in range(5):
+            a = math.radians(k * 72.0)
+            u = Vector((math.cos(a), math.sin(a), 0.0))
+            p0 = Vector((0.0, 0.0, zc + sign * 1.06)) + u * 0.10
+            p1 = Vector((0.0, 0.0, zc + sign * 0.50)) + u * 0.46
+            add_cylinder_between(bm_brass, p0, p1, r0=0.036, r1=0.026, segs=8)
+
+    # 6. Crowned beacon spire rising to z = 9.50 with glowing gold beacon orb
+    spire_prof = [
+        (0.24, 8.12),
+        (0.18, 8.26),
+        (0.12, 8.46),
+        (0.085, 8.88),
+        (0.135, 9.00),
+        (0.068, 9.14),
+    ]
+    add_lathe(bm_brass, spire_prof, segs=18)
+    # Collar bracket around top beacon orb seat
+    add_annulus(bm_bronze, 0.09, 0.18, 9.08, 9.15, segs=14)
+    # Top glowing gold beacon orb (max z = 9.50 exactly)
+    add_uv_sphere(bm_glow, Vector((0.0, 0.0, 9.31)), radius=0.19, segs=16, rings=10)
+
+    finish_mesh(bm_brass, "Astrolabe_Brass_Rings", mats["brass"], smooth=True, auto_smooth_deg=42.0)
+    finish_mesh(bm_bronze, "Astrolabe_Bronze_Hardware", mats["bronze"], smooth=True, auto_smooth_deg=40.0)
+    finish_mesh(bm_crystal, "Astrolabe_Crystal_Core", mats["crystal"], smooth=False)
+    finish_mesh(bm_glow, "Astrolabe_Beacon_Orb", mats["glow_gold"], smooth=True, auto_smooth_deg=45.0)
 
 
 # ---------------------------------------------------------------------------
-# World, Lighting, Cameras, & Render Setup
+# World Shader, Lighting & Cameras
 # ---------------------------------------------------------------------------
-def setup_world_and_lights(scene: bpy.types.Scene) -> None:
-    world = bpy.data.worlds.new("Twilight_Sky")
+def setup_world_twilight(scene):
+    """Procedural studio-twilight World shader split via Light Path -> Is Camera Ray.
+    - Camera Rays (1): clean vertical twilight sky gradient (Window.Y)
+    - Reflection/Illumination Rays (0): rich warm-gold/cool-blue studio environment (Generated.Z)
+    """
+    world = bpy.data.worlds.new("Twilight_Studio")
     scene.world = world
     world.use_nodes = True
     nt = world.node_tree
     nt.nodes.clear()
 
     out = nt.nodes.new("ShaderNodeOutputWorld")
-    bg = nt.nodes.new("ShaderNodeBackground")
-    tex_coord = nt.nodes.new("ShaderNodeTexCoord")
-    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
-    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    out.location = (820, 0)
 
-    # Deep rich twilight-navy zenith fading to cool twilight horizon glow behind the lower dais
-    ramp.color_ramp.elements[0].position = 0.0
-    ramp.color_ramp.elements[0].color = (0.065, 0.082, 0.125, 1.0)
-    e_mid = ramp.color_ramp.elements.new(0.22)
-    e_mid.color = (0.036, 0.048, 0.082, 1.0)
-    ramp.color_ramp.elements[2].position = 0.72
-    ramp.color_ramp.elements[2].color = (0.018, 0.024, 0.045, 1.0)
+    mix_shader = nt.nodes.new("ShaderNodeMixShader")
+    mix_shader.location = (620, 0)
 
-    map_r = nt.nodes.new("ShaderNodeMapRange")
-    map_r.inputs["From Min"].default_value = -0.15
-    map_r.inputs["From Max"].default_value = 0.85
-    map_r.inputs["To Min"].default_value = 0.0
-    map_r.inputs["To Max"].default_value = 1.0
+    lp = nt.nodes.new("ShaderNodeLightPath")
+    lp.location = (360, 260)
 
-    bg.inputs["Strength"].default_value = 1.05
-    nt.links.new(tex_coord.outputs["Generated"], sep.inputs["Vector"])
-    nt.links.new(sep.outputs["Z"], map_r.inputs["Value"])
-    nt.links.new(map_r.outputs["Result"], ramp.inputs["Fac"])
-    nt.links.new(ramp.outputs["Color"], bg.inputs["Color"])
-    nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    tc.location = (-560, 0)
 
-    light_col = bpy.data.collections.new("Lighting")
-    scene.collection.children.link(light_col)
+    # Branch 1: Camera Rays -> vertical twilight gradient (Window.Y)
+    sep_cam = nt.nodes.new("ShaderNodeSeparateXYZ")
+    sep_cam.location = (-300, 140)
+    ramp_cam = nt.nodes.new("ShaderNodeValToRGB")
+    ramp_cam.location = (-60, 140)
+    elems_cam = ramp_cam.color_ramp.elements
+    elems_cam[0].position = 0.0
+    elems_cam[0].color = (0.11, 0.14, 0.21, 1.0)
+    elems_cam[1].position = 0.85
+    elems_cam[1].color = (0.015, 0.022, 0.045, 1.0)
+    bg_cam = nt.nodes.new("ShaderNodeBackground")
+    bg_cam.location = (360, 100)
+    bg_cam.inputs["Strength"].default_value = 1.0
 
-    def add_area_light(name, loc, target, energy, color, size):
-        ld = bpy.data.lights.new(name=name, type="AREA")
-        ld.energy = energy
-        ld.color = color
-        ld.size = size
-        lo = bpy.data.objects.new(name, ld)
-        lo.location = loc
-        direction = Vector(target) - Vector(loc)
-        lo.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
-        light_col.objects.link(lo)
+    nt.links.new(tc.outputs["Window"], sep_cam.inputs["Vector"])
+    nt.links.new(sep_cam.outputs["Y"], ramp_cam.inputs["Fac"])
+    nt.links.new(ramp_cam.outputs["Color"], bg_cam.inputs["Color"])
 
-    def add_point_light(name, loc, energy, color, radius):
-        ld = bpy.data.lights.new(name=name, type="POINT")
-        ld.energy = energy
-        ld.color = color
-        ld.shadow_soft_size = radius
-        lo = bpy.data.objects.new(name, ld)
-        lo.location = loc
-        light_col.objects.link(lo)
+    # Branch 2: Reflection/Illumination Rays -> warm-gold/cool-blue studio environment (Generated.Z)
+    sep_env = nt.nodes.new("ShaderNodeSeparateXYZ")
+    sep_env.location = (-300, -180)
+    ramp_env = nt.nodes.new("ShaderNodeValToRGB")
+    ramp_env.location = (-60, -180)
+    elems_env = ramp_env.color_ramp.elements
+    elems_env[0].position = 0.0
+    elems_env[0].color = (0.08, 0.12, 0.22, 1.0)   # cool slate-blue lower bounce
+    elems_env[1].position = 0.48
+    elems_env[1].color = (0.34, 0.26, 0.16, 1.0)   # warm bronze-slate horizon
+    e_hi = ramp_env.color_ramp.elements.new(0.68)
+    e_hi.color = (1.00, 0.84, 0.56, 1.0)           # warm amber-ivory upper-horizon studio band
+    e_top = ramp_env.color_ramp.elements.new(0.95)
+    e_top.color = (0.28, 0.40, 0.62, 1.0)          # soft cool zenith fill
+    bg_env = nt.nodes.new("ShaderNodeBackground")
+    bg_env.location = (360, -140)
+    bg_env.inputs["Strength"].default_value = 1.6
 
-    # Practical cyan beacon glow right at the crystal core
-    add_point_light("Light_Crystal_Beacon", (0.0, 0.0, 5.35), 220.0, (0.08, 0.85, 1.00), 0.35)
-    # Practical warm gold top beacon orb glow
-    add_point_light("Light_Top_Beacon", (0.0, 0.0, 8.92), 65.0, (1.00, 0.78, 0.34), 0.22)
+    nt.links.new(tc.outputs["Generated"], sep_env.inputs["Vector"])
+    nt.links.new(sep_env.outputs["Z"], ramp_env.inputs["Fac"])
+    nt.links.new(ramp_env.outputs["Color"], bg_env.inputs["Color"])
 
-    # Warm studio key light from front-right elevated
-    add_area_light("Light_Key_Warm", (10.5, -9.5, 10.5), (0.0, 0.0, 3.2), 1050.0, (1.00, 0.90, 0.76), 4.5)
-    # Cool twilight rim light from back-left to separate dark basalt edges
-    add_area_light("Light_Rim_Cool", (-10.0, 8.5, 7.5), (0.0, 0.0, 2.8), 720.0, (0.60, 0.78, 1.00), 5.0)
-    # Soft front-left fill to read dark steps clearly
-    add_area_light("Light_Fill_Soft", (-8.5, -9.0, 4.5), (0.0, 0.0, 1.0), 260.0, (0.76, 0.84, 1.00), 5.5)
+    nt.links.new(lp.outputs["Is Camera Ray"], mix_shader.inputs["Fac"])
+    nt.links.new(bg_env.outputs["Background"], mix_shader.inputs[1])
+    nt.links.new(bg_cam.outputs["Background"], mix_shader.inputs[2])
+    nt.links.new(mix_shader.outputs["Shader"], out.inputs["Surface"])
 
 
-def setup_render_engine(scene: bpy.types.Scene) -> None:
+def _add_sun_light(name: str, loc, target, color, energy: float, angle: float = 0.12):
+    data = bpy.data.lights.new(name=name, type="SUN")
+    data.color = color
+    data.energy = energy
+    data.angle = angle
+    obj = bpy.data.objects.new(name=name, object_data=data)
+    bpy.context.collection.objects.link(obj)
+    obj.location = Vector(loc)
+    direction = Vector(target) - obj.location
+    obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+    return obj
+
+
+def _add_area_light(name: str, loc, target, color, energy: float, size: float):
+    data = bpy.data.lights.new(name=name, type="AREA")
+    data.color = color
+    data.energy = energy
+    data.size = size
+    obj = bpy.data.objects.new(name=name, object_data=data)
+    bpy.context.collection.objects.link(obj)
+    obj.location = Vector(loc)
+    direction = Vector(target) - obj.location
+    obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+    return obj
+
+
+def _add_point_light(name: str, loc, color, energy: float, radius: float = 0.25):
+    data = bpy.data.lights.new(name=name, type="POINT")
+    data.color = color
+    data.energy = energy
+    data.shadow_soft_size = radius
+    obj = bpy.data.objects.new(name=name, object_data=data)
+    bpy.context.collection.objects.link(obj)
+    obj.location = Vector(loc)
+    return obj
+
+
+def setup_lighting():
+    # Crisp SUN key + large soft warm front-left fill + cool back-left rim
+    _add_sun_light("Key_Sun_Warm", (10.5, -10.5, 11.5), (0.0, 0.0, 3.6), (1.00, 0.92, 0.78), 3.2, angle=0.12)
+    _add_area_light("Fill_WarmLeft", (-11.0, -7.5, 6.2), (0.0, 0.0, 2.8), (1.00, 0.88, 0.72), 450.0, 8.0)
+    _add_area_light("Rim_CoolBack", (-8.0, 12.0, 9.5), (0.0, 0.0, 4.2), (0.65, 0.80, 1.00), 650.0, 7.0)
+
+    # Subtle practical point lights (gentle kiss, no wash)
+    _add_point_light("Practical_Crystal_Cyan", (0.0, 0.0, 5.35), (0.10, 0.82, 1.00), 30.0, 0.45)
+    _add_point_light("Practical_Beacon_Gold", (0.0, 0.0, 9.31), (1.00, 0.62, 0.14), 40.0, 0.28)
+
+
+def create_camera(name: str, loc, target, cam_type="PERSP", lens=35.0, ortho_scale=11.0, up_axis="Y"):
+    cam_data = bpy.data.cameras.new(name)
+    cam_data.type = cam_type
+    if cam_type == "PERSP":
+        cam_data.lens = lens
+    else:
+        cam_data.ortho_scale = ortho_scale
+    cam_data.clip_start = 0.05
+    cam_data.clip_end = 100.0
+    cam_obj = bpy.data.objects.new(name, cam_data)
+    bpy.context.collection.objects.link(cam_obj)
+    cam_obj.location = Vector(loc)
+    direction = Vector(target) - cam_obj.location
+    cam_obj.rotation_euler = direction.to_track_quat("-Z", up_axis).to_euler()
+    return cam_obj
+
+
+def configure_render(scene):
     scene.render.engine = "CYCLES"
     scene.cycles.device = "CPU"
     scene.cycles.use_denoising = False
-    scene.cycles.samples = 144
-    scene.cycles.use_adaptive_sampling = True
-    scene.cycles.adaptive_threshold = 0.008
-    scene.cycles.max_bounces = 2
+    scene.cycles.samples = 160
+    scene.cycles.use_adaptive_sampling = False
+    scene.cycles.max_bounces = 1
     scene.cycles.diffuse_bounces = 1
-    scene.cycles.glossy_bounces = 1
+    scene.cycles.glossy_bounces = 0
     scene.cycles.transmission_bounces = 0
     scene.cycles.volume_bounces = 0
-    scene.cycles.sample_clamp_direct = 5.0
-    scene.cycles.sample_clamp_indirect = 1.2
-    scene.cycles.blur_glossy = 2.0
+    scene.cycles.caustics_reflective = False
+    scene.cycles.caustics_refractive = False
+    scene.cycles.blur_glossy = 3.0
+    scene.cycles.sample_clamp_direct = 4.0
+    scene.cycles.sample_clamp_indirect = 0.5
 
-    scene.render.resolution_x = 600
-    scene.render.resolution_y = 600
+    scene.render.resolution_x = 640
+    scene.render.resolution_y = 640
     scene.render.resolution_percentage = 100
     scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGB"
 
     scene.view_settings.view_transform = "Filmic"
     scene.view_settings.look = "Medium High Contrast"
-    scene.view_settings.exposure = 0.15
+    scene.view_settings.exposure = 0.0
+    scene.view_settings.gamma = 1.0
 
 
-def make_camera(
-    name: str,
-    location: tuple[float, float, float],
-    target: tuple[float, float, float],
-    cam_type: str = "PERSP",
-    lens: float = 38.0,
-    ortho_scale: float = 11.4,
-    up_axis: str = "Y",
-) -> bpy.types.Object:
-    cd = bpy.data.cameras.new(name=name)
-    cd.type = cam_type
-    if cam_type == "PERSP":
-        cd.lens = lens
-    else:
-        cd.ortho_scale = ortho_scale
-    cd.clip_start = 0.1
-    cd.clip_end = 100.0
-    co = bpy.data.objects.new(name, cd)
-    co.location = location
-    direction = Vector(target) - Vector(location)
-    co.rotation_euler = direction.to_track_quat("-Z", up_axis).to_euler()
-    bpy.context.scene.collection.objects.link(co)
-    return co
-
-
-def render_four_views(scene: bpy.types.Scene, render_dir: Path) -> None:
+def render_views(scene, render_dir: Path):
     render_dir.mkdir(parents=True, exist_ok=True)
-    views = [
-        (
-            "hero_3q.png",
-            make_camera(
-                "Cam_Hero",
-                location=(9.8, -11.4, 7.6),
-                target=(0.0, 0.0, 3.85),
-                cam_type="PERSP",
-                lens=34.0,
-            ),
-        ),
-        (
-            "top_down.png",
-            make_camera(
-                "Cam_TopDown",
-                location=(0.0, 0.0, 18.0),
-                target=(0.0, 0.0, 0.0),
-                cam_type="ORTHO",
-                ortho_scale=11.4,
-                up_axis="Y",
-            ),
-        ),
-        (
-            "side_elev.png",
-            make_camera(
-                "Cam_SideElev",
-                location=(18.0, 0.0, 4.55),
-                target=(0.0, 0.0, 4.55),
-                cam_type="ORTHO",
-                ortho_scale=11.4,
-                up_axis="Y",
-            ),
-        ),
+    cameras = [
+        ("hero_3q.png", create_camera("Cam_Hero", (9.2, -11.6, 9.2), (0.0, 0.0, 3.35), "PERSP", lens=34.0)),
+        ("top_down.png", create_camera("Cam_Top", (0.0, 0.0, 18.0), (0.0, 0.0, 0.0), "ORTHO", ortho_scale=11.4)),
+        ("side_elev.png", create_camera("Cam_Side", (18.0, 0.0, 4.55), (0.0, 0.0, 4.55), "ORTHO", ortho_scale=11.6)),
         (
             "button_closeup.png",
-            make_camera(
-                "Cam_ButtonCloseup",
-                location=(2.35, -8.30, 2.30),
-                target=(-0.15, -1.85, 0.30),
-                cam_type="PERSP",
-                lens=31.0,
-            ),
+            create_camera("Cam_Button", (0.0, -8.8, 3.55), (0.0, -1.45, 0.45), "PERSP", lens=30.0),
         ),
     ]
-    for filename, cam in views:
+    for fn, cam in cameras:
         scene.camera = cam
-        scene.render.filepath = str(render_dir / filename)
+        scene.render.filepath = str(render_dir / fn)
         bpy.ops.render.render(write_still=True)
 
 
-# ---------------------------------------------------------------------------
-# CLI & Main Entry
-# ---------------------------------------------------------------------------
-def parse_args() -> argparse.Namespace:
-    argv = sys.argv
-    if "--" in argv:
-        argv = argv[argv.index("--") + 1:]
-    else:
-        argv = []
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--out-glb", type=Path, required=True)
-    ap.add_argument("--render-dir", type=Path, required=True)
-    return ap.parse_args(argv)
-
-
-def main() -> None:
-    args = parse_args()
-    clear_scene()
-    scene = bpy.context.scene
-
-    geo_col = bpy.data.collections.new("Landmark_Geometry")
-    scene.collection.children.link(geo_col)
-
-    # Clean carved dark basalt & trim (NO blotchy TexNoise)
-    mat_basalt = make_principled_mat(
-        "Mat_Dark_Basalt",
-        base_color=(0.040, 0.044, 0.052),
-        metallic=0.0,
-        roughness=0.62,
-        specular=0.45,
-    )
-    mat_trim = make_principled_mat(
-        "Mat_Basalt_Trim",
-        base_color=(0.078, 0.085, 0.098),
-        metallic=0.0,
-        roughness=0.55,
-        specular=0.48,
-    )
-    mat_brass = make_principled_mat(
-        "Mat_Antique_Brass",
-        base_color=(0.86, 0.64, 0.24),
-        metallic=0.88,
-        roughness=0.26,
-        specular=0.60,
-    )
-    mat_gold_glow = make_principled_mat(
-        "Mat_Gold_Beacon_Glow",
-        base_color=(1.00, 0.74, 0.20),
-        metallic=0.35,
-        roughness=0.14,
-        emission_color=(1.00, 0.72, 0.18),
-        emission_strength=4.2,
-    )
-    mat_crystal = make_crystal_core_mat("Mat_Crystal_Core")
-
-    build_dais_and_inlays(geo_col, mat_basalt, mat_trim, mat_brass)
-    build_button_pads(geo_col, mat_brass, mat_basalt, mat_trim)
-    build_lantern_piers(geo_col, mat_basalt, mat_trim, mat_brass, mat_gold_glow)
-    build_pedestal_and_buttresses(geo_col, mat_basalt, mat_trim, mat_brass)
-    build_armillary_and_beacon(geo_col, mat_brass, mat_crystal, mat_gold_glow)
-
-    # Export only Landmark_Geometry objects to GLB 2.0
+def export_glb(out_glb: Path):
+    out_glb.parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.object.select_all(action="DESELECT")
-    for obj in geo_col.objects:
+    for obj in bpy.context.scene.objects:
         if obj.type == "MESH":
             obj.select_set(True)
-
-    args.out_glb.parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.export_scene.gltf(
-        filepath=str(args.out_glb),
+        filepath=str(out_glb),
         export_format="GLB",
         use_selection=True,
         export_apply=True,
         export_yup=True,
+        export_materials="EXPORT",
     )
 
-    setup_world_and_lights(scene)
-    setup_render_engine(scene)
-    render_four_views(scene, args.render_dir)
+
+def main():
+    args = parse_args()
+    scene = clear_scene()
+    mats = build_materials()
+
+    build_dais(mats)
+    build_button_pads(mats)
+    build_lantern_piers(mats)
+    build_pedestal_and_buttresses(mats)
+    build_armillary_astrolabe(mats)
+
+    setup_world_twilight(scene)
+    setup_lighting()
+    configure_render(scene)
+
+    export_glb(Path(args.out_glb))
+    render_views(scene, Path(args.render_dir))
 
 
 if __name__ == "__main__":
