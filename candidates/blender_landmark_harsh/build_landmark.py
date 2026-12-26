@@ -628,3 +628,633 @@ def build_continuous_loft_curve(
     p3: Vector,
     steps: int,
     radii_xy: tuple[float, float],
+    taper_end: float = 0.72,
+    profile_sides: int = 8,
+) -> bmesh.types.BMesh:
+    bm = bmesh.new()
+    pts = []
+    tangents = []
+    for i in range(steps + 1):
+        t = i / steps
+        mt = 1.0 - t
+        pos = (mt**3) * p0 + 3.0 * (mt**2) * t * p1 + 3.0 * mt * (t**2) * p2 + (t**3) * p3
+        tan = (
+            3.0 * (mt**2) * (p1 - p0)
+            + 6.0 * mt * t * (p2 - p1)
+            + 3.0 * (t**2) * (p3 - p2)
+        ).normalized()
+        pts.append(pos)
+        tangents.append(tan)
+
+    rings = []
+    rx0, ry0 = radii_xy
+    for i in range(steps + 1):
+        t = i / steps
+        scale = 1.0 + (taper_end - 1.0) * t
+        rx = rx0 * scale
+        ry = ry0 * scale
+        tan = tangents[i]
+        ref = Vector((pts[i].x, pts[i].y, 0.0))
+        if ref.length < 1e-4:
+            ref = Vector((1.0, 0.0, 0.0))
+        else:
+            ref.normalize()
+        binorm = tan.cross(ref)
+        if binorm.length < 1e-4:
+            binorm = Vector((0.0, 1.0, 0.0))
+        else:
+            binorm.normalize()
+        normal = binorm.cross(tan).normalized()
+        ring = []
+        for s in range(profile_sides):
+            ang = 2.0 * math.pi * s / profile_sides
+            off = normal * (rx * math.cos(ang)) + binorm * (ry * math.sin(ang))
+            ring.append(bm.verts.new(pts[i] + off))
+        rings.append(ring)
+
+    for i in range(steps):
+        for s in range(profile_sides):
+            ns = (s + 1) % profile_sides
+            bm.faces.new((rings[i][s], rings[i][ns], rings[i + 1][ns], rings[i + 1][s]))
+    bm.faces.new(list(reversed(rings[0])))
+    bm.faces.new(rings[-1])
+    return bm
+
+
+def build_crystal_bipyramid(
+    segments: int,
+    radius: float,
+    half_height: float,
+    waist_half: float = 0.22,
+    twist_rad: float = 0.14,
+) -> bmesh.types.BMesh:
+    bm = bmesh.new()
+    top_tip = bm.verts.new((0.0, 0.0, half_height))
+    bot_tip = bm.verts.new((0.0, 0.0, -half_height))
+    upper = []
+    lower = []
+    for i in range(segments):
+        ang = 2.0 * math.pi * i / segments
+        upper.append(bm.verts.new((radius * math.cos(ang + twist_rad * 0.5), radius * math.sin(ang + twist_rad * 0.5), waist_half)))
+        lower.append(bm.verts.new((radius * math.cos(ang - twist_rad * 0.5), radius * math.sin(ang - twist_rad * 0.5), -waist_half)))
+    for i in range(segments):
+        ni = (i + 1) % segments
+        bm.faces.new((upper[i], upper[ni], top_tip))
+        bm.faces.new((lower[ni], lower[i], bot_tip))
+        bm.faces.new((lower[i], lower[ni], upper[ni], upper[i]))
+    return bm
+
+
+def build_extruded_poly(
+    pts_xy: list[tuple[float, float]],
+    z_bottom: float,
+    z_top: float,
+) -> bmesh.types.BMesh:
+    bm = bmesh.new()
+    bot = [bm.verts.new((x, y, z_bottom)) for x, y in pts_xy]
+    top = [bm.verts.new((x, y, z_top)) for x, y in pts_xy]
+    n = len(pts_xy)
+    for i in range(n):
+        ni = (i + 1) % n
+        bm.faces.new((bot[i], bot[ni], top[ni], top[i]))
+    bm.faces.new(list(reversed(bot)))
+    bm.faces.new(top)
+    return bm
+
+
+def build_four_point_star_poly(
+    r_outer: float,
+    r_inner: float,
+    angle_offset: float = 0.0,
+) -> list[tuple[float, float]]:
+    pts = []
+    for i in range(8):
+        ang = angle_offset + i * (math.pi / 4.0)
+        r = r_outer if i % 2 == 0 else r_inner
+        pts.append((r * math.cos(ang), r * math.sin(ang)))
+    return pts
+
+
+def build_chevron_poly(
+    y_tip: float,
+    half_w: float,
+    thickness: float,
+    arm_drop: float,
+) -> list[tuple[float, float]]:
+    return [
+        (0.0, y_tip),
+        (-half_w, y_tip - arm_drop),
+        (-half_w, y_tip - arm_drop - thickness),
+        (0.0, y_tip - thickness),
+        (half_w, y_tip - arm_drop - thickness),
+        (half_w, y_tip - arm_drop),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Architectural Sub-Assemblies
+# ---------------------------------------------------------------------------
+def build_dais_and_inlays(mats: dict[str, bpy.types.Material]) -> None:
+    make_object("Dais_LowerPlinth", build_cylinder_frustum(48, 4.92, 4.82, -0.44, -0.22), mats["basalt_dark"], smooth=True, auto_smooth_deg=35.0)
+    make_object("Dais_TrimCollar", build_beveled_ring(40, 4.46, 4.76, -0.214, -0.055, bevel=0.02), mats["stone_trim"], smooth=True, auto_smooth_deg=35.0)
+    make_object("Dais_MainDeck", build_cylinder_frustum(48, 4.62, 4.56, -0.202, 0.0), mats["deck_slate"], smooth=True, auto_smooth_deg=35.0)
+    make_object("Dais_OuterCurb", build_beveled_ring(40, 4.38, 4.55, 0.004, 0.038, bevel=0.008), mats["stone_trim"], smooth=True, auto_smooth_deg=35.0)
+    for i in range(24):
+        ang = i * (2.0 * math.pi / 24.0)
+        d = Vector((math.cos(ang), math.sin(ang), 0.0))
+        is_cardinal = (i % 6 == 0)
+        is_major = (i % 2 == 0)
+        w = 0.095 if is_cardinal else (0.062 if is_major else 0.034)
+        z_bot = 0.034
+        z_top = 0.054 if is_cardinal else 0.050
+        h = z_top - z_bot
+        r0 = 4.395 if is_major else 4.425
+        r1 = 4.535
+        zc = (z_bot + z_top) * 0.5
+        make_object(f"Curb_CompassTick_{i}", build_rect_bar(d * r0 + Vector((0.0, 0.0, zc)), d * r1 + Vector((0.0, 0.0, zc)), w, h), mats["brass_bright"] if is_major else mats["brass_satin"], smooth=False)
+    make_object("Floor_BrassInlayRing", build_beveled_ring(24, 2.28, 2.42, 0.004, 0.028, bevel=0.006), mats["brass_satin"], smooth=True)
+    blocked_degs = (28.8, 90.0, 151.2, 212.35, 270.0, 327.65)
+    for i in range(12):
+        deg = i * 30.0
+        if any(min(abs(deg - b), 360.0 - abs(deg - b)) < 9.0 for b in blocked_degs):
+            continue
+        ang = math.radians(deg)
+        d = Vector((math.cos(ang), math.sin(ang), 0.0))
+        make_object(f"Floor_OuterTick_{i}", build_rect_bar(d * 2.43 + Vector((0.0, 0.0, 0.013)), d * 2.66 + Vector((0.0, 0.0, 0.013)), 0.044, 0.016), mats["brass_satin"], smooth=False)
+    make_object("Floor_PedestalBrassRing", build_beveled_ring(20, 1.44, 1.52, 0.004, 0.026, bevel=0.005), mats["brass_bright"], smooth=True)
+    for i in range(8):
+        ang = i * math.pi / 4.0
+        d = Vector((math.cos(ang), math.sin(ang), 0.0))
+        width = 0.075 if i % 2 == 0 else 0.045
+        make_object(f"Floor_CompassSpoke_{i}", build_rect_bar(d * 1.53 + Vector((0, 0, 0.017)), d * 2.27 + Vector((0, 0, 0.017)), width, 0.018), mats["brass_satin"], smooth=False)
+    for bname, bx, by in [("Astro_Beam", -3.0, -1.9), ("Astro_Ascend", 3.0, -1.9), ("Astro_Relic", 0.0, 3.7)]:
+        vec = Vector((bx, by, 0.0))
+        dist = vec.length
+        u = vec.normalized()
+        make_object(f"Floor_PadRunner_{bname}", build_rect_bar(u * 2.43 + Vector((0, 0, 0.014)), u * (dist - 0.525) + Vector((0, 0, 0.014)), 0.14, 0.016), mats["brass_satin"], smooth=False)
+    for idx, (deg, r_end) in enumerate(((28.8, 3.68), (151.2, 3.68), (270.0, 4.36))):
+        ang = math.radians(deg)
+        d = Vector((math.cos(ang), math.sin(ang), 0.0))
+        make_object(f"Floor_SeamRib_{idx}", build_rect_bar(d * 2.44 + Vector((0.0, 0.0, 0.009)), d * r_end + Vector((0.0, 0.0, 0.009)), 0.055, 0.014), mats["stone_trim"], smooth=False)
+    d_front = Vector((0.0, -1.0, 0.0))
+    make_object("Floor_SeamBrass_2", build_rect_bar(d_front * 2.45 + Vector((0.0, 0.0, 0.018)), d_front * 4.35 + Vector((0.0, 0.0, 0.018)), 0.036, 0.016), mats["brass_satin"], smooth=False)
+    for idx, deg in enumerate((242.0, 298.0)):
+        ang = math.radians(deg)
+        mx = 4.02 * math.cos(ang)
+        my = 4.02 * math.sin(ang)
+        make_object(f"FrontMarker_{idx}_Base", build_cylinder_frustum(12, 0.295, 0.23, 0.005, 0.185, angle_offset=math.pi / 12.0), mats["stone_trim"], smooth=True, auto_smooth_deg=38.0, location=(mx, my, 0.0))
+        make_object(f"FrontMarker_{idx}_Cap", build_cylinder_frustum(12, 0.205, 0.118, 0.187, 0.252, angle_offset=math.pi / 12.0), mats["brass_satin"], smooth=True, auto_smooth_deg=35.0, location=(mx, my, 0.0))
+        make_object(f"FrontMarker_{idx}_Gem", build_cylinder_frustum(8, 0.088, 0.068, 0.254, 0.302), mats["crystal_core_bright"], smooth=True, location=(mx, my, 0.0))
+    for idx, (a0_deg, a1_deg) in enumerate(((247.0, 267.0), (273.0, 293.0))):
+        steps = 6
+        r_arc = 4.02
+        for s in range(steps):
+            t0 = math.radians(a0_deg + (a1_deg - a0_deg) * (s / steps))
+            t1 = math.radians(a0_deg + (a1_deg - a0_deg) * ((s + 1) / steps))
+            make_object(f"FrontArc_{idx}_{s}", build_rect_bar(Vector((r_arc * math.cos(t0), r_arc * math.sin(t0), 0.011)), Vector((r_arc * math.cos(t1), r_arc * math.sin(t1), 0.011)), 0.048, 0.014), mats["brass_satin"], smooth=False)
+    for idx, (a0_deg, a1_deg) in enumerate(((36.0, 74.0), (106.0, 144.0))):
+        steps = 8
+        r_arc = 4.02
+        for s in range(steps):
+            t0 = math.radians(a0_deg + (a1_deg - a0_deg) * (s / steps))
+            t1 = math.radians(a0_deg + (a1_deg - a0_deg) * ((s + 1) / steps))
+            make_object(f"RearArc_{idx}_{s}", build_rect_bar(Vector((r_arc * math.cos(t0), r_arc * math.sin(t0), 0.011)), Vector((r_arc * math.cos(t1), r_arc * math.sin(t1), 0.011)), 0.042, 0.014), mats["brass_satin"], smooth=False)
+
+
+def build_button_pads(mats: dict[str, bpy.types.Material]) -> None:
+    pads = [
+        ("Astro_Beam", -3.0, -1.9, mats["pad_cyan"], "star"),
+        ("Astro_Ascend", 3.0, -1.9, mats["pad_gold"], "chevron"),
+        ("Astro_Relic", 0.0, 3.7, mats["pad_emerald"], "diamond"),
+    ]
+    for name, bx, by, accent_mat, glyph_kind in pads:
+        make_object(f"Pad_{name}_Base", build_cylinder_frustum(24, 0.575, 0.525, 0.005, 0.072), mats["stone_trim"], smooth=True, auto_smooth_deg=35.0, location=(bx, by, 0.0))
+        make_object(f"Pad_{name}_BrassRim", build_beveled_ring(22, 0.39, 0.505, 0.048, 0.106, bevel=0.010), mats["brass_bright"], smooth=True, location=(bx, by, 0.0))
+        make_object(f"Pad_{name}_Glow", build_cylinder_frustum(24, 0.385, 0.365, 0.076, 0.124), accent_mat, smooth=True, location=(bx, by, 0.0))
+        make_object(f"Pad_{name}_GlyphRing", build_beveled_ring(14, 0.215, 0.258, 0.120, 0.150, bevel=0.006), mats["bronze_dark"], smooth=True, location=(bx, by, 0.0))
+        if glyph_kind == "star":
+            star_pts = build_four_point_star_poly(0.19, 0.062, angle_offset=math.pi / 4.0)
+            make_object(f"Pad_{name}_Emblem", build_extruded_poly(star_pts, 0.118, 0.156), mats["bronze_dark"], smooth=False, location=(bx, by, 0.0))
+            make_object(f"Pad_{name}_EmblemCore", build_cylinder_frustum(8, 0.052, 0.036, 0.158, 0.174), mats["brass_bright"], smooth=False, location=(bx, by, 0.0))
+        elif glyph_kind == "chevron":
+            top_chev = build_chevron_poly(y_tip=0.145, half_w=0.145, thickness=0.052, arm_drop=0.105)
+            bot_chev = build_chevron_poly(y_tip=0.025, half_w=0.125, thickness=0.048, arm_drop=0.095)
+            make_object(f"Pad_{name}_EmblemTop", build_extruded_poly(top_chev, 0.118, 0.156), mats["bronze_dark"], smooth=False, location=(bx, by, 0.0))
+            make_object(f"Pad_{name}_EmblemBot", build_extruded_poly(bot_chev, 0.118, 0.156), mats["bronze_dark"], smooth=False, location=(bx, by, 0.0))
+        else:
+            outer_diam = [(0.175, 0.0), (0.0, 0.175), (-0.175, 0.0), (0.0, -0.175)]
+            make_object(f"Pad_{name}_Emblem", build_extruded_poly(outer_diam, 0.118, 0.152), mats["bronze_dark"], smooth=False, location=(bx, by, 0.0))
+            make_object(f"Pad_{name}_EmblemGem", build_cylinder_frustum(8, 0.092, 0.058, 0.154, 0.174, angle_offset=math.pi / 8.0), mats["brass_bright"], smooth=False, location=(bx, by, 0.0))
+
+
+def build_rear_lantern_piers(mats: dict[str, bpy.types.Material]) -> None:
+    r_pier = 4.02
+    for idx, deg in enumerate((28.8, 151.2)):
+        ang = math.radians(deg)
+        px = r_pier * math.cos(ang)
+        py = r_pier * math.sin(ang)
+        tag = f"Pier_{idx}"
+        make_object(f"{tag}_Base", build_cylinder_frustum(8, 0.36, 0.30, 0.005, 0.28, angle_offset=math.pi / 8.0), mats["basalt_dark"], smooth=False, location=(px, py, 0.0))
+        make_object(f"{tag}_FootCollar", build_beveled_ring(8, 0.20, 0.29, 0.282, 0.36, bevel=0.01), mats["brass_satin"], smooth=True, location=(px, py, 0.0))
+        make_object(f"{tag}_Shaft", build_cylinder_frustum(8, 0.24, 0.185, 0.362, 1.70, angle_offset=math.pi / 8.0), mats["stone_trim"], smooth=False, location=(px, py, 0.0))
+        make_object(f"{tag}_Tray", build_cylinder_frustum(8, 0.24, 0.285, 1.702, 1.82), mats["brass_satin"], smooth=True, location=(px, py, 0.0))
+        make_object(f"{tag}_Flame", build_cylinder_frustum(8, 0.135, 0.135, 1.825, 2.22), mats["gold_glow"], smooth=True, location=(px, py, 0.0))
+        for m in range(4):
+            ma = ang + m * math.pi / 2.0 + math.pi / 4.0
+            mx = px + 0.195 * math.cos(ma)
+            my = py + 0.195 * math.sin(ma)
+            make_object(f"{tag}_Mullion_{m}", build_rect_bar(Vector((mx, my, 1.79)), Vector((mx, my, 2.26)), 0.035, 0.035), mats["brass_bright"], smooth=False)
+        make_object(f"{tag}_CapBase", build_cylinder_frustum(8, 0.31, 0.195, 2.225, 2.38, angle_offset=math.pi / 8.0), mats["brass_satin"], smooth=False, location=(px, py, 0.0))
+        make_object(f"{tag}_Finial", build_cylinder_frustum(8, 0.165, 0.028, 2.382, 2.62, angle_offset=math.pi / 8.0), mats["brass_bright"], smooth=True, location=(px, py, 0.0))
+
+
+def build_pedestal_and_buttresses(mats: dict[str, bpy.types.Material]) -> None:
+    make_object("Pedestal_Lower", build_cylinder_frustum(18, 1.34, 1.18, 0.005, 0.28), mats["basalt_dark"], smooth=True, auto_smooth_deg=35.0)
+    make_object("Pedestal_MidStep", build_cylinder_frustum(18, 1.12, 0.96, 0.282, 0.56), mats["stone_trim"], smooth=True, auto_smooth_deg=35.0)
+    make_object("Pedestal_LowerCollar", build_beveled_ring(14, 0.72, 1.02, 0.562, 0.70, bevel=0.022), mats["brass_satin"], smooth=True)
+    make_object("Pedestal_Waist", build_cylinder_frustum(18, 0.78, 0.62, 0.702, 1.56), mats["basalt_dark"], smooth=True, auto_smooth_deg=35.0)
+    for i in range(8):
+        ang = i * math.pi / 4.0
+        ca, sa = math.cos(ang), math.sin(ang)
+        make_object(f"Pedestal_Rib_{i}", build_rect_bar(Vector((0.77 * ca, 0.77 * sa, 0.70)), Vector((0.61 * ca, 0.61 * sa, 1.56)), 0.048, 0.055), mats["brass_bright"], smooth=False)
+    make_object("Pedestal_CapitalCollar", build_cylinder_frustum(18, 0.64, 0.96, 1.562, 1.84), mats["brass_satin"], smooth=True)
+    make_object("Pedestal_CapitalLip", build_beveled_ring(14, 0.70, 1.02, 1.842, 1.96, bevel=0.02), mats["brass_bright"], smooth=True)
+    make_object("Pedestal_GlowBand", build_beveled_ring(14, 0.80, 0.90, 1.72, 1.80, bevel=0.01), mats["crystal_core_bright"], smooth=True)
+    make_object("Pedestal_PortalEmitter", build_beveled_ring(14, 0.50, 0.67, 1.846, 1.912, bevel=0.010), mats["crystal_core_bright"], smooth=True)
+    make_object("Pedestal_EmitterLens", build_cylinder_frustum(16, 0.34, 0.22, 1.846, 1.90), mats["crystal_core_bright"], smooth=True)
+    make_object("Pedestal_CenterStem", build_cylinder_frustum(12, 0.20, 0.12, 1.86, 2.02), mats["brass_bright"], smooth=True)
+
+    for idx, deg in enumerate((45.0, 135.0, 225.0, 315.0)):
+        ang = math.radians(deg)
+        d = Vector((math.cos(ang), math.sin(ang), 0.0))
+        p0 = d * 1.13 + Vector((0.0, 0.0, 0.16))
+        p1 = d * 2.02 + Vector((0.0, 0.0, 0.85))
+        p2 = d * 2.18 + Vector((0.0, 0.0, 2.15))
+        p3 = d * 1.50 + Vector((0.0, 0.0, 2.68))
+        make_object(f"Buttress_Spine_{idx}", build_continuous_loft_curve(p0, p1, p2, p3, steps=8, radii_xy=(0.078, 0.064), taper_end=0.78, profile_sides=8), mats["brass_satin"], smooth=True)
+        shoe_x = 1.13 * math.cos(ang)
+        shoe_y = 1.13 * math.sin(ang)
+        make_object(f"Buttress_ShoeFlange_{idx}", build_cylinder_frustum(8, 0.225, 0.188, 0.008, 0.102, angle_offset=ang + math.pi / 8.0), mats["bronze_dark"], smooth=True, auto_smooth_deg=35.0, location=(shoe_x, shoe_y, 0.0))
+        make_object(f"Buttress_ShoeSocket_{idx}", build_cylinder_frustum(8, 0.165, 0.120, 0.098, 0.265, angle_offset=ang + math.pi / 8.0), mats["brass_bright"], smooth=True, auto_smooth_deg=35.0, location=(shoe_x, shoe_y, 0.0))
+        for bi in range(4):
+            ba = ang + bi * (math.pi / 2.0) + math.pi / 4.0
+            bx = shoe_x + 0.162 * math.cos(ba)
+            by = shoe_y + 0.162 * math.sin(ba)
+            make_object(f"Buttress_ShoeBolt_{idx}_{bi}", build_cylinder_frustum(5, 0.022, 0.020, 0.088, 0.124, angle_offset=ba), mats["brass_satin"], smooth=False, location=(bx, by, 0.0))
+        spine_cap_rot = tuple(d.to_track_quat("Z", "Y").to_euler())
+        make_object(f"Buttress_TopSocket_{idx}", build_cylinder_frustum(8, 0.095, 0.072, -0.055, 0.055, angle_offset=math.pi / 8.0), mats["brass_bright"], smooth=True, auto_smooth_deg=35.0, location=tuple(d * 1.56 + Vector((0.0, 0.0, 2.68))), rotation=spine_cap_rot)
+        s0 = d * 0.68 + Vector((0.0, 0.0, 1.56))
+        s1 = d * 1.88 + Vector((0.0, 0.0, 1.62))
+        brace_dir = (s1 - s0).normalized()
+        brace_rot = tuple(brace_dir.to_track_quat("Z", "Y").to_euler())
+        make_object(f"Buttress_Brace_{idx}", build_rect_bar(s0, s1, 0.068, 0.088), mats["brass_bright"], smooth=False)
+        make_object(f"Buttress_BraceCollarIn_{idx}", build_beveled_ring(6, 0.048, 0.095, -0.045, 0.045, bevel=0.012), mats["brass_satin"], smooth=True, location=tuple(s0 + brace_dir * 0.07), rotation=brace_rot)
+        make_object(f"Buttress_BraceCollarOut_{idx}", build_beveled_ring(6, 0.048, 0.092, -0.045, 0.045, bevel=0.012), mats["brass_satin"], smooth=True, location=tuple(s1 - brace_dir * 0.06), rotation=brace_rot)
+
+    make_object("Cradle_Ring", build_beveled_ring(20, 1.42, 1.60, 2.61, 2.75, bevel=0.018), mats["brass_satin"], smooth=True)
+    collar_profile = [
+        (0.088, -0.048),
+        (0.098, -0.036),
+        (0.098, -0.012),
+        (0.086, -0.002),
+        (0.086, 0.016),
+        (0.072, 0.030),
+        (0.072, 0.042),
+    ]
+    acorn_profile = [
+        (0.056, 0.044),
+        (0.068, 0.056),
+        (0.070, 0.074),
+        (0.062, 0.096),
+        (0.044, 0.118),
+        (0.022, 0.136),
+        (0.0, 0.148),
+    ]
+    for t_idx, t_deg in enumerate((0.0, 90.0, 180.0, 270.0)):
+        t_ang = math.radians(t_deg)
+        td = Vector((math.cos(t_ang), math.sin(t_ang), 0.0))
+        t_rot = tuple(td.to_track_quat("Z", "Y").to_euler())
+        make_object(f"Cradle_TrunnionCap_{t_idx}", build_lathe_profile(10, collar_profile, angle_offset=math.pi / 10.0), mats["brass_satin"], smooth=True, auto_smooth_deg=42.0, location=tuple(td * 1.62 + Vector((0.0, 0.0, 2.68))), rotation=t_rot)
+        make_object(f"Cradle_TrunnionPin_{t_idx}", build_lathe_profile(10, acorn_profile, angle_offset=math.pi / 10.0), mats["brass_bright"], smooth=True, auto_smooth_deg=48.0, location=tuple(td * 1.62 + Vector((0.0, 0.0, 2.68))), rotation=t_rot)
+    meridian_yaw = math.radians(22.5)
+    u_m = Vector((math.cos(meridian_yaw), math.sin(meridian_yaw), 0.0))
+    n_m = Vector((-math.sin(meridian_yaw), math.cos(meridian_yaw), 0.0))
+    gusset_pin_rot = tuple(n_m.to_track_quat("Z", "Y").to_euler())
+    for side_idx, sx in enumerate((-1.0, 1.0)):
+        make_object(f"Cradle_GussetBracket_{side_idx}", build_rect_bar(u_m * (sx * 1.56) + Vector((0.0, 0.0, 2.57)), u_m * (sx * 1.56) + Vector((0.0, 0.0, 2.79)), 0.21, 0.25, up_hint=u_m), mats["brass_bright"], smooth=False)
+        make_object(f"Cradle_GussetPin_{side_idx}", build_cylinder_frustum(10, 0.036, 0.036, -0.132, 0.132), mats["brass_satin"], smooth=True, location=tuple(u_m * (sx * 1.57) + Vector((0.0, 0.0, 2.68))), rotation=gusset_pin_rot)
+
+
+def build_astrolabe_and_beacon(mats: dict[str, bpy.types.Material]) -> None:
+    center = Vector((0.0, 0.0, 3.85))
+    meridian_yaw = math.radians(22.5)
+    u_m = Vector((math.cos(meridian_yaw), math.sin(meridian_yaw), 0.0))
+    pivot_pin_rot = tuple(u_m.to_track_quat("Z", "Y").to_euler())
+
+    make_object("Astro_OuterMeridian", build_beveled_ring(24, 1.88, 2.04, -0.072, 0.072, bevel=0.018), mats["brass_satin"], smooth=True, location=tuple(center), rotation=(math.pi / 2.0, 0.0, meridian_yaw))
+    for i in range(12):
+        ang = i * (2.0 * math.pi / 12.0)
+        if i in (3, 9):
+            continue
+        radial_dir = (u_m * math.cos(ang) + Vector((0.0, 0.0, math.sin(ang)))).normalized()
+        boss_pos = center + radial_dir * 2.04
+        boss_rot = tuple(radial_dir.to_track_quat("Z", "Y").to_euler())
+        make_object(f"Astro_MeridianBoss_{i}", build_cylinder_frustum(8, 0.055, 0.032, -0.035, 0.035), mats["brass_bright"], smooth=True, location=tuple(boss_pos), rotation=boss_rot)
+
+    ecliptic_rot = (math.radians(32.0), 0.0, meridian_yaw)
+    make_object("Astro_EclipticRing", build_beveled_ring(22, 1.56, 1.69, -0.062, 0.062, bevel=0.015), mats["brass_bright"], smooth=True, location=tuple(center), rotation=ecliptic_rot)
+    for sx in (-1.0, 1.0):
+        make_object(f"Astro_PivotPin_{int(sx > 0)}", build_cylinder_frustum(10, 0.055, 0.055, -0.17, 0.17), mats["brass_bright"], smooth=True, location=tuple(center + u_m * (sx * 1.78)), rotation=pivot_pin_rot)
+
+    inner_rot_euler = Euler((math.radians(-22.0), math.radians(-26.0), math.radians(12.0)), "XYZ")
+    inner_rot = tuple(inner_rot_euler)
+    make_object("Astro_InnerEquatorial", build_beveled_ring(22, 1.24, 1.35, -0.052, 0.052, bevel=0.012), mats["brass_satin"], smooth=True, location=tuple(center), rotation=inner_rot)
+    rot_mat = inner_rot_euler.to_matrix()
+    for i in range(4):
+        ang = i * math.pi / 2.0 + math.pi / 4.0
+        local_dir = Vector((math.cos(ang), math.sin(ang), 0.0))
+        world_dir = rot_mat @ local_dir
+        make_object(f"Astro_SpokeArm_{i}", build_rect_bar(center + world_dir * 0.61, center + world_dir * 1.27, 0.052, 0.068, up_hint=(rot_mat @ Vector((0.0, 0.0, 1.0)))), mats["brass_bright"], smooth=False)
+
+    ecliptic_mat = Euler(ecliptic_rot, "XYZ").to_matrix()
+    n_ecl = ecliptic_mat @ Vector((0.0, 0.0, 1.0))
+    n_inn = rot_mat @ Vector((0.0, 0.0, 1.0))
+    trunnion_axis = n_ecl.cross(n_inn).normalized()
+    trunnion_rot = tuple(trunnion_axis.to_track_quat("Z", "Y").to_euler())
+    for side_idx, s in enumerate((-1.0, 1.0)):
+        make_object(f"Astro_TrunnionPin_{side_idx}", build_cylinder_frustum(6, 0.044, 0.044, -0.15, 0.15), mats["brass_bright"], smooth=True, location=tuple(center + trunnion_axis * (s * 1.46)), rotation=trunnion_rot)
+        make_object(f"Astro_TrunnionFlangeInner_{side_idx}", build_cylinder_frustum(8, 0.072, 0.068, -0.024, 0.024), mats["brass_satin"], smooth=True, location=tuple(center + trunnion_axis * (s * 1.376)), rotation=trunnion_rot)
+        make_object(f"Astro_TrunnionFlangeOuter_{side_idx}", build_cylinder_frustum(8, 0.072, 0.068, -0.024, 0.024), mats["brass_satin"], smooth=True, location=tuple(center + trunnion_axis * (s * 1.545)), rotation=trunnion_rot)
+
+    make_object("Core_BrassBelt", build_beveled_ring(14, 0.54, 0.63, -0.075, 0.075, bevel=0.016), mats["brass_bright"], smooth=True, location=tuple(center), rotation=inner_rot)
+    make_object("Core_Crystal", build_crystal_bipyramid(8, 0.49, 0.96, waist_half=0.22, twist_rad=0.18), mats["crystal_cyan"], smooth=False, location=tuple(center))
+    make_object("Core_GoldHalo", build_beveled_ring(14, 0.70, 0.76, -0.025, 0.025, bevel=0.008), mats["gold_glow"], smooth=True, location=tuple(center), rotation=inner_rot)
+    for i in range(4):
+        ang = i * math.pi / 2.0
+        world_dir = rot_mat @ Vector((math.cos(ang), math.sin(ang), 0.0))
+        make_object(f"Core_HaloStrut_{i}", build_rect_bar(center + world_dir * 0.61, center + world_dir * 0.73, 0.028, 0.028, up_hint=n_inn), mats["brass_bright"], smooth=False)
+
+    make_object("Beacon_Socket", build_cylinder_frustum(10, 0.290, 0.215, 5.76, 6.02), mats["brass_satin"], smooth=True)
+    make_object("Beacon_Adapter", build_cylinder_frustum(10, 0.208, 0.164, 6.022, 6.105), mats["brass_bright"], smooth=True)
+    make_object("Beacon_Collar", build_beveled_ring(10, 0.128, 0.208, 6.107, 6.178, bevel=0.012), mats["brass_satin"], smooth=True)
+    make_object("Beacon_SpireShaft", build_cylinder_frustum(10, 0.162, 0.114, 6.180, 7.06), mats["brass_satin"], smooth=True)
+    for i in range(4):
+        ang = i * math.pi / 2.0 + math.pi / 4.0
+        d_xy = Vector((math.cos(ang), math.sin(ang), 0.0))
+        make_object(f"Beacon_OrnamentFin_{i}", build_continuous_loft_curve(d_xy * 0.168 + Vector((0.0, 0.0, 6.16)), d_xy * 0.222 + Vector((0.0, 0.0, 6.60)), d_xy * 0.188 + Vector((0.0, 0.0, 6.96)), d_xy * 0.165 + Vector((0.0, 0.0, 7.12)), steps=5, radii_xy=(0.036, 0.018), taper_end=0.80, profile_sides=6), mats["brass_bright"], smooth=True)
+    make_object("Beacon_UpperCollar", build_beveled_ring(12, 0.082, 0.204, 7.04, 7.17, bevel=0.015), mats["brass_bright"], smooth=True)
+    make_object("Beacon_EmitterRing", build_beveled_ring(10, 0.105, 0.178, 7.172, 7.212, bevel=0.008), mats["crystal_core_bright"], smooth=True)
+    make_object("Beacon_CradleCup", build_beveled_ring(14, 0.155, 0.248, 7.215, 7.285, bevel=0.012), mats["brass_satin"], smooth=True)
+    make_object("Beacon_Jewel", build_crystal_bipyramid(8, 0.23, 0.40, waist_half=0.095, twist_rad=0.15), mats["crystal_core_bright"], smooth=False, location=(0.0, 0.0, 7.50))
+    for i in range(4):
+        ang = i * math.pi / 2.0 + math.pi / 4.0
+        ca, sa = math.cos(ang), math.sin(ang)
+        make_object(f"Beacon_Prong_{i}", build_rect_bar(Vector((0.125 * ca, 0.125 * sa, 7.09)), Vector((0.235 * ca, 0.235 * sa, 7.36)), 0.042, 0.040), mats["brass_bright"], smooth=False)
+    halo_center = Vector((0.0, 0.0, 7.48))
+    halo_euler = Euler((math.radians(28.0), math.radians(-14.0), math.radians(18.0)), "XYZ")
+    halo_mat = halo_euler.to_matrix()
+    make_object("Beacon_RetainHalo", build_beveled_ring(16, 0.292, 0.358, -0.030, 0.030, bevel=0.010), mats["brass_bright"], smooth=True, location=tuple(halo_center), rotation=tuple(halo_euler))
+    for s_idx, ang_local in enumerate((-math.pi / 2.0, math.pi / 2.0)):
+        pt_ring = halo_center + (halo_mat @ Vector((0.322 * math.cos(ang_local), 0.322 * math.sin(ang_local), 0.0)))
+        dir_xy = Vector((pt_ring.x, pt_ring.y, 0.0)).normalized()
+        make_object(f"Beacon_HaloSupport_{s_idx}", build_rect_bar(dir_xy * 0.205 + Vector((0.0, 0.0, 7.255)), pt_ring, 0.026, 0.026), mats["brass_satin"], smooth=False)
+
+    beam_inner = make_object("SkyPortal_BeamColumn", build_open_frustum(12, 0.145, 0.045, 1.86, 7.02), mats["portal_beam_inner"], smooth=True)
+    beam_outer = make_object("SkyPortal_BeamHalo", build_open_frustum(12, 0.34, 0.095, 1.86, 7.02), mats["portal_beam_outer"], smooth=True)
+    upper_beam = make_object("SkyPortal_UpperBeam", build_open_frustum(10, 0.095, 0.220, 7.52, 9.35), mats["portal_beam_upper"], smooth=True)
+    upper_halo = make_object("SkyPortal_UpperBeamHalo", build_open_frustum(10, 0.175, 0.380, 7.52, 9.25), mats["portal_beam_upper_halo"], smooth=True)
+    for b_obj in (beam_inner, beam_outer, upper_beam, upper_halo):
+        b_obj.visible_shadow = False
+
+
+# ---------------------------------------------------------------------------
+# World, Lighting & Cameras
+# ---------------------------------------------------------------------------
+def setup_world_and_lighting(scene: bpy.types.Scene) -> None:
+    world = bpy.data.worlds.new("LandmarkStudioWorld")
+    scene.world = world
+    world.use_nodes = True
+    if hasattr(world, "cycles") and hasattr(world.cycles, "sampling_method"):
+        world.cycles.sampling_method = "NONE"
+    nt = world.node_tree
+    nt.nodes.clear()
+
+    out = nt.nodes.new("ShaderNodeOutputWorld")
+    mix = nt.nodes.new("ShaderNodeMixShader")
+    lp = nt.nodes.new("ShaderNodeLightPath")
+
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.interpolation = "EASE"
+    ramp.color_ramp.elements[0].position = 0.0
+    ramp.color_ramp.elements[0].color = (0.024, 0.036, 0.072, 1.0)
+    ramp.color_ramp.elements[1].position = 1.0
+    ramp.color_ramp.elements[1].color = (0.018, 0.034, 0.082, 1.0)
+    cam_horizon = ramp.color_ramp.elements.new(0.34)
+    cam_horizon.color = (0.054, 0.078, 0.132, 1.0)
+    bg_cam = nt.nodes.new("ShaderNodeBackground")
+    bg_cam.inputs["Strength"].default_value = 1.0
+
+    sep_env = nt.nodes.new("ShaderNodeSeparateXYZ")
+    ramp_env = nt.nodes.new("ShaderNodeValToRGB")
+    cr_env = ramp_env.color_ramp
+    cr_env.interpolation = "LINEAR"
+    cr_env.elements[0].position = 0.0
+    cr_env.elements[0].color = (0.14, 0.19, 0.29, 1.0)
+    cr_env.elements[1].position = 1.0
+    cr_env.elements[1].color = (0.30, 0.44, 0.66, 1.0)
+    stop_horizon = cr_env.elements.new(0.42)
+    stop_horizon.color = (0.92, 0.58, 0.20, 1.0)
+    stop_upper = cr_env.elements.new(0.70)
+    stop_upper.color = (1.0, 0.88, 0.56, 1.0)
+    bg_env = nt.nodes.new("ShaderNodeBackground")
+    bg_env.inputs["Strength"].default_value = 1.25
+
+    nt.links.new(tc.outputs["Window"], sep.inputs["Vector"])
+    nt.links.new(sep.outputs["Y"], ramp.inputs["Fac"])
+    nt.links.new(ramp.outputs["Color"], bg_cam.inputs["Color"])
+    nt.links.new(tc.outputs["Generated"], sep_env.inputs["Vector"])
+    nt.links.new(sep_env.outputs["Z"], ramp_env.inputs["Fac"])
+    nt.links.new(ramp_env.outputs["Color"], bg_env.inputs["Color"])
+    nt.links.new(lp.outputs["Is Camera Ray"], mix.inputs["Fac"])
+    nt.links.new(bg_env.outputs["Background"], mix.inputs[1])
+    nt.links.new(bg_cam.outputs["Background"], mix.inputs[2])
+    nt.links.new(mix.outputs["Shader"], out.inputs["Surface"])
+
+    def add_sun(name: str, rot_deg: tuple[float, float, float], color: tuple[float, float, float], energy: float, angle_deg: float) -> None:
+        ld = bpy.data.lights.new(name=name, type="SUN")
+        ld.color = color
+        ld.energy = energy
+        ld.angle = math.radians(angle_deg)
+        lo = bpy.data.objects.new(name=name, object_data=ld)
+        lo.rotation_euler = Euler(tuple(math.radians(a) for a in rot_deg), "XYZ")
+        bpy.context.collection.objects.link(lo)
+
+    def add_point(name: str, loc: tuple[float, float, float], color: tuple[float, float, float], energy: float, radius: float) -> None:
+        ld = bpy.data.lights.new(name=name, type="POINT")
+        ld.color = color
+        ld.energy = energy
+        ld.shadow_soft_size = radius
+        lo = bpy.data.objects.new(name=name, object_data=ld)
+        lo.location = Vector(loc)
+        bpy.context.collection.objects.link(lo)
+
+    add_sun("KeySun", (46.0, 0.0, 22.0), (1.0, 0.93, 0.80), 3.45, 5.0)
+    add_sun("FillSun_W", (44.0, 0.0, -78.0), (0.86, 0.92, 1.0), 0.50, 12.0)
+    add_sun("FillSun_E", (46.0, 0.0, 108.0), (1.0, 0.93, 0.84), 0.48, 12.0)
+    add_sun("WarmUnderFill", (-112.0, 0.0, 28.0), (1.0, 0.84, 0.60), 0.18, 18.0)
+    add_point("CoreGlow_Point", (0.0, 0.0, 3.85), (0.08, 0.82, 1.0), 110.0, 0.35)
+    add_point("BeaconGlow_Point", (0.0, 0.0, 7.50), (0.12, 0.86, 1.0), 34.0, 0.24)
+    add_point("GroundBounce_Cyan", (0.0, 0.0, 1.35), (0.10, 0.80, 1.0), 28.0, 0.55)
+
+
+def setup_compositor(scene: bpy.types.Scene) -> None:
+    scene.use_nodes = True
+    nt = scene.node_tree
+    nt.nodes.clear()
+    rl = nt.nodes.new("CompositorNodeRLayers")
+    bblur = nt.nodes.new("CompositorNodeBilateralblur")
+    bblur.iterations = 1
+    bblur.sigma_color = 0.055
+    bblur.sigma_space = 1.8
+
+    glare = nt.nodes.new("CompositorNodeGlare")
+    glare.glare_type = "FOG_GLOW"
+    glare.quality = "MEDIUM"
+    glare.mix = -0.44
+    glare.threshold = 1.15
+    glare.size = 7
+    comp = nt.nodes.new("CompositorNodeComposite")
+
+    nt.links.new(rl.outputs["Image"], bblur.inputs["Image"])
+    nt.links.new(rl.outputs["Image"], bblur.inputs["Determinator"])
+    nt.links.new(bblur.outputs["Image"], glare.inputs["Image"])
+    nt.links.new(glare.outputs["Image"], comp.inputs["Image"])
+
+
+def configure_cycles(scene: bpy.types.Scene) -> None:
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    scene.cycles.use_denoising = False
+    scene.cycles.use_adaptive_sampling = True
+    scene.cycles.adaptive_threshold = 0.015
+    scene.cycles.adaptive_min_samples = 20
+    scene.cycles.samples = 96
+    scene.cycles.max_bounces = 0
+    scene.cycles.diffuse_bounces = 0
+    scene.cycles.glossy_bounces = 0
+    scene.cycles.transmission_bounces = 0
+    scene.cycles.volume_bounces = 0
+    scene.cycles.transparent_max_bounces = 4
+    scene.cycles.caustics_reflective = False
+    scene.cycles.caustics_refractive = False
+    scene.cycles.sample_clamp_direct = 3.2
+    scene.cycles.sample_clamp_indirect = 0.8
+    scene.view_layers[0].use_pass_normal = True
+    scene.render.use_persistent_data = True
+    scene.render.resolution_x = 512
+    scene.render.resolution_y = 512
+    scene.render.resolution_percentage = 100
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGB"
+    scene.view_settings.view_transform = "Filmic"
+    scene.view_settings.look = "Medium High Contrast"
+    scene.view_settings.exposure = -0.04
+
+
+def make_camera(
+    name: str,
+    loc: tuple[float, float, float],
+    target: tuple[float, float, float],
+    cam_type: str = "PERSP",
+    lens: float = 36.0,
+    ortho_scale: float = 11.0,
+    up_axis: str = "Y",
+) -> bpy.types.Object:
+    cd = bpy.data.cameras.new(name)
+    cd.type = cam_type
+    if cam_type == "PERSP":
+        cd.lens = lens
+    else:
+        cd.ortho_scale = ortho_scale
+    cd.clip_start = 0.1
+    cd.clip_end = 100.0
+    co = bpy.data.objects.new(name, cd)
+    co.location = Vector(loc)
+    direction = Vector(target) - Vector(loc)
+    co.rotation_euler = direction.to_track_quat("-Z", up_axis).to_euler()
+    bpy.context.collection.objects.link(co)
+    return co
+
+
+def render_views(scene: bpy.types.Scene, render_dir: Path) -> None:
+    render_dir.mkdir(parents=True, exist_ok=True)
+    cameras = [
+        ("hero_3q.png", make_camera("Cam_Hero", (7.3, -12.0, 6.95), (0.0, 0.25, 3.05), "PERSP", lens=35.0)),
+        ("top_down.png", make_camera("Cam_Top", (0.0, 0.0, 15.0), (0.0, 0.0, 0.0), "ORTHO", ortho_scale=11.4, up_axis="Y")),
+        ("side_elev.png", make_camera("Cam_Side", (13.5, 0.0, 3.80), (0.0, 0.0, 3.80), "ORTHO", ortho_scale=11.4, up_axis="Y")),
+        ("button_closeup.png", make_camera("Cam_Buttons", (0.0, -7.85, 2.35), (0.0, -1.55, 0.22), "PERSP", lens=26.0)),
+    ]
+    for filename, cam in cameras:
+        scene.camera = cam
+        scene.render.filepath = str(render_dir / filename)
+        bpy.ops.render.render(write_still=True)
+
+
+def export_glb(out_glb: Path) -> None:
+    out_glb.parent.mkdir(parents=True, exist_ok=True)
+    bpy.ops.object.select_all(action="DESELECT")
+    for obj in bpy.context.collection.objects:
+        if obj.type == "MESH":
+            obj.select_set(True)
+    bpy.ops.export_scene.gltf(
+        filepath=str(out_glb),
+        export_format="GLB",
+        use_selection=True,
+        export_yup=True,
+        export_apply=True,
+        export_materials="EXPORT",
+    )
+
+
+def main() -> None:
+    args = parse_args()
+    clear_scene()
+    scene = bpy.context.scene
+
+    mats = {
+        "basalt_dark": make_slate_mat("Mat_BasaltDark", (0.028, 0.033, 0.044, 1.0), roughness_min=0.90, roughness_max=0.94, noise_scale=36.0),
+        "deck_slate": make_radial_slate_mat("Mat_DeckSlate", base_color=(0.023, 0.028, 0.039, 1.0), seam_color=(0.008, 0.010, 0.015, 1.0), alt_color=(0.045, 0.053, 0.072, 1.0), ring_count=5.0, deck_radius=4.6, sector_count=16.0, roughness_face=0.89, roughness_seam=0.94),
+        "portal_beam_inner": make_portal_beam_mat("Mat_PortalBeamInner", color=(0.18, 0.88, 1.0, 1.0), emission_strength=3.0, peak_opacity=0.22, edge_power=2.2),
+        "portal_beam_outer": make_portal_beam_mat("Mat_PortalBeamOuter", color=(0.06, 0.68, 0.98, 1.0), emission_strength=2.0, peak_opacity=0.09, edge_power=2.6),
+        "portal_beam_upper": make_portal_beam_mat("Mat_PortalBeamUpper", color=(0.20, 0.90, 1.0, 1.0), emission_strength=2.8, peak_opacity=0.16, edge_power=2.3, upward_fade=True),
+        "portal_beam_upper_halo": make_portal_beam_mat("Mat_PortalBeamUpperHalo", color=(0.08, 0.72, 1.0, 1.0), emission_strength=1.9, peak_opacity=0.07, edge_power=2.6, upward_fade=True),
+        "stone_trim": make_pbr_mat("Mat_StoneTrim", (0.056, 0.066, 0.088, 1.0), metallic=0.0, roughness=0.88),
+        "brass_satin": make_pbr_mat("Mat_BrassSatin", (0.90, 0.62, 0.18, 1.0), metallic=0.92, roughness=0.28),
+        "brass_bright": make_pbr_mat("Mat_BrassBright", (0.98, 0.72, 0.24, 1.0), metallic=0.96, roughness=0.22),
+        "bronze_dark": make_pbr_mat("Mat_BronzeDark", (0.14, 0.085, 0.038, 1.0), metallic=0.86, roughness=0.34),
+        "crystal_cyan": make_crystal_mat("Mat_CrystalCyan", outer_color=(0.004, 0.09, 0.34, 1.0), mid_color=(0.01, 0.48, 0.88, 1.0), core_color=(0.24, 0.94, 1.0, 1.0), emission_strength=0.48, metallic=0.18, roughness=0.09, clearcoat=1.0, clearcoat_roughness=0.03),
+        "crystal_core_bright": make_crystal_mat("Mat_CrystalCoreBright", outer_color=(0.02, 0.34, 0.72, 1.0), mid_color=(0.06, 0.76, 0.98, 1.0), core_color=(0.30, 0.95, 1.0, 1.0), emission_strength=1.35, metallic=0.12, roughness=0.10, clearcoat=1.0, clearcoat_roughness=0.02),
+        "gold_glow": make_pbr_mat("Mat_GoldGlow", (0.98, 0.56, 0.06, 1.0), metallic=0.1, roughness=0.2, emission_color=(1.0, 0.58, 0.08, 1.0), emission_strength=2.3),
+        "pad_cyan": make_pbr_mat("Mat_PadCyan", (0.01, 0.58, 1.0, 1.0), metallic=0.0, roughness=0.24, emission_color=(0.01, 0.64, 1.0, 1.0), emission_strength=1.9),
+        "pad_gold": make_pbr_mat("Mat_PadGold", (0.88, 0.28, 0.008, 1.0), metallic=0.0, roughness=0.24, emission_color=(0.98, 0.32, 0.012, 1.0), emission_strength=1.55),
+        "pad_emerald": make_pbr_mat("Mat_PadEmerald", (0.01, 0.72, 0.16, 1.0), metallic=0.0, roughness=0.24, emission_color=(0.01, 0.76, 0.18, 1.0), emission_strength=1.9),
+    }
+
+    build_dais_and_inlays(mats)
+    build_button_pads(mats)
+    build_rear_lantern_piers(mats)
+    build_pedestal_and_buttresses(mats)
+    build_astrolabe_and_beacon(mats)
+
+    setup_world_and_lighting(scene)
+    setup_compositor(scene)
+    configure_cycles(scene)
+
+    export_glb(args.out_glb)
+    render_views(scene, args.render_dir)
+
+
+if __name__ == "__main__":
+    main()
