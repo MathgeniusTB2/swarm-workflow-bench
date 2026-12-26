@@ -598,3 +598,603 @@ def _check_pair_zfight(
     na_dom = n1[axis]
     if abs(na_dom) < 1e-12:
         return False
+
+    base_gap = _safe_plane_dist(n1, a0, b0)
+    # Linear gradient of plane-A height minus plane-B height with respect to (u, v)
+    if axis == 0:
+        # u = y, v = z, dom = x
+        # dx_B = -(nb1*du + nb2*dv) / nb0
+        # gap(du, dv) = base_gap + n1[1]*du + n1[2]*dv + n1[0]*dx_B
+        gu = n1[1] - n1[0] * (nb[1] / nb_dom)
+        gv = n1[2] - n1[0] * (nb[2] / nb_dom)
+    elif axis == 1:
+        # u = x, v = z, dom = y
+        gu = n1[0] - n1[1] * (nb[0] / nb_dom)
+        gv = n1[2] - n1[1] * (nb[2] / nb_dom)
+    else:
+        # u = x, v = y, dom = z
+        gu = n1[0] - n1[2] * (nb[0] / nb_dom)
+        gv = n1[1] - n1[2] * (nb[1] / nb_dom)
+
+    # Check if gap passes within [-eps, eps] inside the overlap polygon
+    min_g = float("inf")
+    max_g = float("-inf")
+    for du, dv in poly:
+        g = base_gap + gu * du + gv * dv
+        if g < min_g:
+            min_g = g
+        if g > max_g:
+            max_g = g
+    if min_g > eps or max_g < -eps:
+        return False
+    # If the overlap region intersects |gap| <= eps, check if the strip has positive area
+    return True
+
+
+def _detect_zfight_in_scene(
+    tris: List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float], float, float, float, float, float, float]],
+    eps: float,
+) -> int:
+    """Fast broadphase Z-fighting detection for a single glTF scene."""
+    n = len(tris)
+    if n < 2:
+        return 0
+
+    band = 2.0 * eps
+    if not math.isfinite(band) or band <= 0.0:
+        band = max(eps, MIN_VALID_EPS)
+
+    # Split into:
+    # 1. Axis-aligned horizontal fast-path buckets (XZ, XY, YZ) for normal scale coords
+    # 2. Huge triangles (span >= 1e6 or |coord| >= 1e9)
+    # 3. Tilted / non-axis-aligned triangles
+    xz_bands: Dict[int, List[int]] = {}
+    xy_bands: Dict[int, List[int]] = {}
+    yz_bands: Dict[int, List[int]] = {}
+    huge_ids: List[int] = []
+    tilted_ids: List[int] = []
+    normal_small_ids: List[int] = []
+
+    HUGE_SPAN = 1e6
+    HUGE_COORD = 1e9
+
+    def _safe_band(val: float) -> Optional[int]:
+        try:
+            q = val / band
+            if not math.isfinite(q) or abs(q) > 1e15:
+                return None
+            return math.floor(q)
+        except (OverflowError, ZeroDivisionError):
+            return None
+
+    for idx in range(n):
+        t = tris[idx]
+        nx, ny, nz = t[3]
+        xmin, xmax, ymin, ymax, zmin, zmax = t[4], t[5], t[6], t[7], t[8], t[9]
+        max_c = max(abs(xmin), abs(xmax), abs(ymin), abs(ymax), abs(zmin), abs(zmax))
+        max_s = max(xmax - xmin, ymax - ymin, zmax - zmin)
+
+        if max_c >= HUGE_COORD or max_s >= HUGE_SPAN or not math.isfinite(max_s):
+            huge_ids.append(idx)
+            continue
+
+        normal_small_ids.append(idx)
+
+        # Axis-aligned fast path (flat triangles within ~0.08 deg of axis plane)
+        if abs(ny) >= 0.999999 and (ymax - ymin) <= band:
+            b = _safe_band(0.5 * (ymin + ymax))
+            if b is not None:
+                lst = xz_bands.get(b)
+                if lst is None:
+                    xz_bands[b] = [idx]
+                else:
+                    lst.append(idx)
+                continue
+        if abs(nz) >= 0.999999 and (zmax - zmin) <= band:
+            b = _safe_band(0.5 * (zmin + zmax))
+            if b is not None:
+                lst = xy_bands.get(b)
+                if lst is None:
+                    xy_bands[b] = [idx]
+                else:
+                    lst.append(idx)
+                continue
+        if abs(nx) >= 0.999999 and (xmax - xmin) <= band:
+            b = _safe_band(0.5 * (xmin + xmax))
+            if b is not None:
+                lst = yz_bands.get(b)
+                if lst is None:
+                    yz_bands[b] = [idx]
+                else:
+                    lst.append(idx)
+                continue
+
+        tilted_ids.append(idx)
+
+    seen_pairs: set = set()
+    zfight_count = 0
+
+    def _record_pair(i: int, j: int) -> None:
+        nonlocal zfight_count
+        if i == j:
+            return
+        key = (i, j) if i < j else (j, i)
+        if key in seen_pairs:
+            return
+        if _check_pair_zfight(tris[i], tris[j], eps):
+            seen_pairs.add(key)
+            zfight_count += 1
+
+    def _check_axis_bands(
+        bands: Dict[int, List[int]],
+        u_min_idx: int, u_max_idx: int,
+        v_min_idx: int, v_max_idx: int,
+    ) -> None:
+        nonlocal zfight_count
+        if not bands:
+            return
+        # Process each band with its adjacent band b+1 (prevents boundary misses)
+        keys_sorted = sorted(bands.keys())
+        for b in keys_sorted:
+            ids = bands[b]
+            m = len(ids)
+            if m == 0:
+                continue
+            # Estimate good 2D grid cell size from median/sample span
+            if m > 12:
+                step = max(1, m // 64)
+                spans = []
+                for k in range(0, m, step):
+                    tt = tris[ids[k]]
+                    su = tt[u_max_idx] - tt[u_min_idx]
+                    sv = tt[v_max_idx] - tt[v_min_idx]
+                    spans.append(su if su > sv else sv)
+                spans.sort()
+                med = spans[len(spans) // 2]
+                cell = max(med * 2.0, band, 1.0)
+            else:
+                cell = max(band, 1.0)
+
+            inv_cell = 1.0 / cell
+            grid: Dict[int, List[int]] = {}
+            small: List[int] = []
+            large: List[int] = []
+
+            if m <= 32:
+                # Direct 2D sweep-and-prune on small bucket
+                ids_s = sorted(ids, key=lambda ii: tris[ii][u_min_idx])
+                for a_pos in range(m):
+                    ia = ids_s[a_pos]
+                    ta = tris[ia]
+                    a_umax = ta[u_max_idx] + eps
+                    a_vmin = ta[v_min_idx] - eps
+                    a_vmax = ta[v_max_idx] + eps
+                    for b_pos in range(a_pos + 1, m):
+                        ib = ids_s[b_pos]
+                        tb = tris[ib]
+                        if tb[u_min_idx] > a_umax:
+                            break
+                        if tb[v_min_idx] > a_vmax or tb[v_max_idx] < a_vmin:
+                            continue
+                        _record_pair(ia, ib)
+            else:
+                for ii in ids:
+                    tt = tris[ii]
+                    iu0 = math.floor(tt[u_min_idx] * inv_cell)
+                    iu1 = math.floor(tt[u_max_idx] * inv_cell)
+                    iv0 = math.floor(tt[v_min_idx] * inv_cell)
+                    iv1 = math.floor(tt[v_max_idx] * inv_cell)
+                    ncells = (iu1 - iu0 + 1) * (iv1 - iv0 + 1)
+                    if ncells > 16:
+                        large.append(ii)
+                    else:
+                        small.append(ii)
+                        for iu in range(iu0, iu1 + 1):
+                            hi = (iu & 0xFFFFFFFF) << 32
+                            for iv in range(iv0, iv1 + 1):
+                                ck = hi | (iv & 0xFFFFFFFF)
+                                cl = grid.get(ck)
+                                if cl is None:
+                                    grid[ck] = [ii]
+                                else:
+                                    cl.append(ii)
+
+                # Small vs small inside grid cells
+                for cl in grid.values():
+                    lc = len(cl)
+                    if lc < 2:
+                        continue
+                    for p in range(lc):
+                        ia = cl[p]
+                        ta = tris[ia]
+                        a_umin = ta[u_min_idx] - eps
+                        a_umax = ta[u_max_idx] + eps
+                        a_vmin = ta[v_min_idx] - eps
+                        a_vmax = ta[v_max_idx] + eps
+                        for q in range(p + 1, lc):
+                            ib = cl[q]
+                            if ia == ib:
+                                continue
+                            tb = tris[ib]
+                            if tb[u_min_idx] > a_umax or tb[u_max_idx] < a_umin:
+                                continue
+                            if tb[v_min_idx] > a_vmax or tb[v_max_idx] < a_vmin:
+                                continue
+                            _record_pair(ia, ib)
+
+                # Large vs large (sweep-and-prune)
+                if len(large) >= 2:
+                    large_s = sorted(large, key=lambda ii: tris[ii][u_min_idx])
+                    ll = len(large_s)
+                    for p in range(ll):
+                        ia = large_s[p]
+                        ta = tris[ia]
+                        a_umax = ta[u_max_idx] + eps
+                        a_vmin = ta[v_min_idx] - eps
+                        a_vmax = ta[v_max_idx] + eps
+                        for q in range(p + 1, ll):
+                            ib = large_s[q]
+                            tb = tris[ib]
+                            if tb[u_min_idx] > a_umax:
+                                break
+                            if tb[v_min_idx] > a_vmax or tb[v_max_idx] < a_vmin:
+                                continue
+                            _record_pair(ia, ib)
+
+                # Large vs small (sweep-and-prune, guarded by ia == ib)
+                if large and small:
+                    large_s = sorted(large, key=lambda ii: tris[ii][u_min_idx])
+                    small_s = sorted(small, key=lambda ii: tris[ii][u_min_idx])
+                    s_start = 0
+                    ns = len(small_s)
+                    for ia in large_s:
+                        ta = tris[ia]
+                        a_umin = ta[u_min_idx] - eps
+                        a_umax = ta[u_max_idx] + eps
+                        a_vmin = ta[v_min_idx] - eps
+                        a_vmax = ta[v_max_idx] + eps
+                        while s_start < ns and tris[small_s[s_start]][u_max_idx] < a_umin:
+                            s_start += 1
+                        q = s_start
+                        while q < ns:
+                            ib = small_s[q]
+                            tb = tris[ib]
+                            if tb[u_min_idx] > a_umax:
+                                break
+                            if ia != ib and tb[v_min_idx] <= a_vmax and tb[v_max_idx] >= a_vmin:
+                                _record_pair(ia, ib)
+                            q += 1
+
+            # Cross-band check with b + 1 using sweep-and-prune
+            adj = bands.get(b + 1)
+            if adj:
+                s1 = sorted(ids, key=lambda ii: tris[ii][u_min_idx])
+                s2 = sorted(adj, key=lambda ii: tris[ii][u_min_idx])
+                j_start = 0
+                n2 = len(s2)
+                for ia in s1:
+                    ta = tris[ia]
+                    a_umin = ta[u_min_idx] - eps
+                    a_umax = ta[u_max_idx] + eps
+                    a_vmin = ta[v_min_idx] - eps
+                    a_vmax = ta[v_max_idx] + eps
+                    while j_start < n2 and tris[s2[j_start]][u_max_idx] < a_umin:
+                        j_start += 1
+                    q = j_start
+                    while q < n2:
+                        ib = s2[q]
+                        tb = tris[ib]
+                        if tb[u_min_idx] > a_umax:
+                            break
+                        if ia != ib and tb[v_min_idx] <= a_vmax and tb[v_max_idx] >= a_vmin:
+                            _record_pair(ia, ib)
+                        q += 1
+
+    # Indices into tuple: xmin=4, xmax=5, ymin=6, ymax=7, zmin=8, zmax=9
+    _check_axis_bands(xz_bands, 4, 5, 8, 9)
+    _check_axis_bands(xy_bands, 4, 5, 6, 7)
+    _check_axis_bands(yz_bands, 6, 7, 8, 9)
+
+    # Tilted triangles: 3D AABB sweep-and-prune across ALL tilted triangles (no >2000 skip!)
+    if tilted_ids:
+        # Also cross-check tilted triangles against near-axis-aligned flat triangles if they overlap
+        # First tilted vs tilted
+        tilted_s = sorted(tilted_ids, key=lambda ii: tris[ii][4])
+        nt = len(tilted_s)
+        for p in range(nt):
+            ia = tilted_s[p]
+            ta = tris[ia]
+            a_xmax = ta[5] + eps
+            a_ymin = ta[6] - eps
+            a_ymax = ta[7] + eps
+            a_zmin = ta[8] - eps
+            a_zmax = ta[9] + eps
+            for q in range(p + 1, nt):
+                ib = tilted_s[q]
+                tb = tris[ib]
+                if tb[4] > a_xmax:
+                    break
+                if tb[6] > a_ymax or tb[7] < a_ymin:
+                    continue
+                if tb[8] > a_zmax or tb[9] < a_zmin:
+                    continue
+                _record_pair(ia, ib)
+
+        # Cross-check tilted triangles that are within 2.5 deg of an axis plane against that axis pool
+        near_xz = []
+        near_xy = []
+        near_yz = []
+        for ii in tilted_ids:
+            nx, ny, nz = tris[ii][3]
+            if abs(ny) >= COS_COPLANAR_MAX_ANGLE:
+                near_xz.append(ii)
+            elif abs(nz) >= COS_COPLANAR_MAX_ANGLE:
+                near_xy.append(ii)
+            elif abs(nx) >= COS_COPLANAR_MAX_ANGLE:
+                near_yz.append(ii)
+
+        def _cross_tilted_axis(
+            t_list: List[int],
+            bands: Dict[int, List[int]],
+            d_min_idx: int, d_max_idx: int,
+        ) -> None:
+            if not t_list or not bands:
+                return
+            for ia in t_list:
+                ta = tris[ia]
+                b0 = _safe_band(ta[d_min_idx] - eps)
+                b1 = _safe_band(ta[d_max_idx] + eps)
+                if b0 is None or b1 is None:
+                    continue
+                # Bound band scan only for safety if triangle is huge (already excluded)
+                if b1 - b0 > 512:
+                    # Fallback sweep-and-prune over all keys in bands
+                    for ids_b in bands.values():
+                        for ib in ids_b:
+                            if ia != ib:
+                                _record_pair(ia, ib)
+                    continue
+                for b in range(b0 - 1, b1 + 2):
+                    ids_b = bands.get(b)
+                    if not ids_b:
+                        continue
+                    for ib in ids_b:
+                        if ia != ib:
+                            _record_pair(ia, ib)
+
+        _cross_tilted_axis(near_xz, xz_bands, 6, 7)
+        _cross_tilted_axis(near_xy, xy_bands, 8, 9)
+        _cross_tilted_axis(near_yz, yz_bands, 4, 5)
+
+    # Huge triangles: 3D AABB sweep-and-prune against huge AND ALL normal/small (zero overhead if empty!)
+    if huge_ids:
+        # huge vs huge
+        huge_s = sorted(huge_ids, key=lambda ii: tris[ii][4])
+        nh = len(huge_s)
+        for p in range(nh):
+            ia = huge_s[p]
+            ta = tris[ia]
+            a_xmax = ta[5] + eps
+            a_ymin = ta[6] - eps
+            a_ymax = ta[7] + eps
+            a_zmin = ta[8] - eps
+            a_zmax = ta[9] + eps
+            for q in range(p + 1, nh):
+                ib = huge_s[q]
+                tb = tris[ib]
+                if tb[4] > a_xmax:
+                    break
+                if tb[6] > a_ymax or tb[7] < a_ymin:
+                    continue
+                if tb[8] > a_zmax or tb[9] < a_zmin:
+                    continue
+                _record_pair(ia, ib)
+
+        # huge vs ALL normal/small with 3D AABB sweep-and-prune
+        if normal_small_ids:
+            ns_s = sorted(normal_small_ids, key=lambda ii: tris[ii][4])
+            n_ns = len(ns_s)
+            j_start = 0
+            for ia in huge_s:
+                ta = tris[ia]
+                a_xmin = ta[4] - eps
+                a_xmax = ta[5] + eps
+                a_ymin = ta[6] - eps
+                a_ymax = ta[7] + eps
+                a_zmin = ta[8] - eps
+                a_zmax = ta[9] + eps
+                # Advance start pointer only if ta's xmin is strictly past previous
+                k = j_start
+                while k < n_ns and tris[ns_s[k]][5] < a_xmin:
+                    k += 1
+                j_start = k
+                while k < n_ns:
+                    ib = ns_s[k]
+                    tb = tris[ib]
+                    if tb[4] > a_xmax:
+                        break
+                    if tb[6] <= a_ymax and tb[7] >= a_ymin and tb[8] <= a_zmax and tb[9] >= a_zmin:
+                        _record_pair(ia, ib)
+                    k += 1
+
+    return zfight_count
+
+
+# ---------------------------------------------------------------------------
+# GLB Binary / Schema Reader
+# ---------------------------------------------------------------------------
+
+def _get_buffer_view(
+    gltf: Dict[str, Any],
+    bin_data: bytes,
+    bv_idx: Any,
+    required_min_stride: int,
+    stats: Dict[str, int],
+) -> Optional[Tuple[int, int, int]]:
+    """Validate bufferView and return (byte_offset, byte_length, byte_stride).
+
+    Returns None and increments parse_errors or truncated_buffers on failure.
+    """
+    bvs = gltf.get("bufferViews")
+    if not isinstance(bvs, list) or not _is_strict_int(bv_idx) or bv_idx < 0 or bv_idx >= len(bvs):
+        stats["parse_errors"] += 1
+        return None
+    bv = bvs[bv_idx]
+    if not isinstance(bv, dict):
+        stats["parse_errors"] += 1
+        return None
+
+    buf_idx = bv.get("buffer", 0)
+    if not _is_strict_int(buf_idx) or buf_idx != 0:
+        stats["parse_errors"] += 1
+        return None
+
+    bv_offset = bv.get("byteOffset", 0)
+    if not _is_strict_int(bv_offset) or bv_offset < 0:
+        stats["parse_errors"] += 1
+        return None
+
+    bv_len = bv.get("byteLength")
+    if not _is_strict_int(bv_len) or bv_len < 0:
+        stats["parse_errors"] += 1
+        return None
+
+    stride = bv.get("byteStride")
+    if stride is not None:
+        if not _is_strict_int(stride) or stride < required_min_stride:
+            stats["parse_errors"] += 1
+            return None
+    else:
+        stride = 0
+
+    if bv_offset + bv_len > len(bin_data):
+        stats["truncated_buffers"] += 1
+        return None
+
+    return (bv_offset, bv_len, stride)
+
+
+def _read_positions(
+    gltf: Dict[str, Any],
+    bin_data: bytes,
+    acc_idx: Any,
+    stats: Dict[str, int],
+) -> Optional[List[Tuple[float, float, float]]]:
+    accessors = gltf.get("accessors")
+    if not isinstance(accessors, list) or not _is_strict_int(acc_idx) or acc_idx < 0 or acc_idx >= len(accessors):
+        stats["parse_errors"] += 1
+        return None
+    acc = accessors[acc_idx]
+    if not isinstance(acc, dict):
+        stats["parse_errors"] += 1
+        return None
+    if acc.get("componentType") != COMP_FLOAT or acc.get("type") != "VEC3":
+        stats["parse_errors"] += 1
+        return None
+    count = acc.get("count")
+    if not _is_strict_int(count) or count < 0:
+        stats["parse_errors"] += 1
+        return None
+    if count == 0:
+        return []
+
+    bv_idx = acc.get("bufferView")
+    bv_info = _get_buffer_view(gltf, bin_data, bv_idx, 12, stats)
+    if bv_info is None:
+        return None
+    bv_offset, bv_len, bv_stride = bv_info
+
+    acc_offset = acc.get("byteOffset", 0)
+    if not _is_strict_int(acc_offset) or acc_offset < 0:
+        stats["parse_errors"] += 1
+        return None
+
+    elem_size = 12
+    stride = bv_stride if bv_stride > 0 else elem_size
+    needed_in_bv = acc_offset + (count - 1) * stride + elem_size
+    if needed_in_bv > bv_len:
+        stats["truncated_buffers"] += 1
+        return None
+
+    base = bv_offset + acc_offset
+    if base + (count - 1) * stride + elem_size > len(bin_data):
+        stats["truncated_buffers"] += 1
+        return None
+
+    if stride == elem_size:
+        flat = struct.unpack_from(f"<{count * 3}f", bin_data, base)
+        return [(flat[i], flat[i + 1], flat[i + 2]) for i in range(0, count * 3, 3)]
+
+    unpack3 = struct.Struct("<3f").unpack_from
+    return [unpack3(bin_data, base + i * stride) for i in range(count)]
+
+
+def _read_indices(
+    gltf: Dict[str, Any],
+    bin_data: bytes,
+    acc_idx: Any,
+    stats: Dict[str, int],
+) -> Optional[Sequence[int]]:
+    accessors = gltf.get("accessors")
+    if not isinstance(accessors, list) or not _is_strict_int(acc_idx) or acc_idx < 0 or acc_idx >= len(accessors):
+        stats["parse_errors"] += 1
+        return None
+    acc = accessors[acc_idx]
+    if not isinstance(acc, dict):
+        stats["parse_errors"] += 1
+        return None
+    comp = acc.get("componentType")
+    if comp not in INDEX_FORMATS or acc.get("type") != "SCALAR":
+        stats["parse_errors"] += 1
+        return None
+    csz, fmt_char = INDEX_FORMATS[comp]
+    count = acc.get("count")
+    if not _is_strict_int(count) or count < 0:
+        stats["parse_errors"] += 1
+        return None
+    if count == 0:
+        return ()
+
+    bv_idx = acc.get("bufferView")
+    bv_info = _get_buffer_view(gltf, bin_data, bv_idx, csz, stats)
+    if bv_info is None:
+        return None
+    bv_offset, bv_len, bv_stride = bv_info
+
+    acc_offset = acc.get("byteOffset", 0)
+    if not _is_strict_int(acc_offset) or acc_offset < 0:
+        stats["parse_errors"] += 1
+        return None
+
+    stride = bv_stride if bv_stride > 0 else csz
+    needed_in_bv = acc_offset + (count - 1) * stride + csz
+    if needed_in_bv > bv_len:
+        stats["truncated_buffers"] += 1
+        return None
+
+    base = bv_offset + acc_offset
+    if base + (count - 1) * stride + csz > len(bin_data):
+        stats["truncated_buffers"] += 1
+        return None
+
+    if stride == csz:
+        return struct.unpack_from(f"<{count}{fmt_char}", bin_data, base)
+
+    unpack1 = struct.Struct(f"<{fmt_char}").unpack_from
+    return [unpack1(bin_data, base + i * stride)[0] for i in range(count)]
+
+
+def _audit_glb_file(path: str, eps: float) -> Dict[str, Any]:
+    stats: Dict[str, int] = {
+        "files_checked": 1,
+        "triangles_checked": 0,
+        "zfight_pairs": 0,
+        "degenerate_triangles": 0,
+        "nan_inf_vertices": 0,
+        "non_finite_transforms": 0,
+        "truncated_buffers": 0,
+        "out_of_range_indices": 0,
+        "node_cycles": 0,
+        "hierarchy_expansion_limit": 0,
+        "parse_errors": 0,
+    }
