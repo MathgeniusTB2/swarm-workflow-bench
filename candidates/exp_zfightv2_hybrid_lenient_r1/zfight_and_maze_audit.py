@@ -1499,3 +1499,753 @@ def tokenize_luau(src: str) -> List[Token]:
     return tokens
 
 
+# --- Luau Recursive Descent Parser (produces clean tuple AST) ---
+
+class LuauParser:
+    def __init__(self, tokens: List[Token]) -> None:
+        self.tokens = tokens
+        self.pos = 0
+
+    def peek(self, off: int = 0) -> Token:
+        idx = self.pos + off
+        if idx >= len(self.tokens):
+            return self.tokens[-1]
+        return self.tokens[idx]
+
+    def at(self, kind: str, val: Any = None) -> bool:
+        t = self.peek()
+        return t[0] == kind and (val is None or t[1] == val)
+
+    def advance(self) -> Token:
+        t = self.peek()
+        if self.pos < len(self.tokens) - 1:
+            self.pos += 1
+        return t
+
+    def expect(self, kind: str, val: Any = None) -> Token:
+        t = self.peek()
+        if t[0] != kind or (val is not None and t[1] != val):
+            raise SyntaxError(f"Expected ({kind}, {val}), got ({t[0]}, {t[1]}) at line {t[2]}")
+        return self.advance()
+
+    # -- Type annotation skipping helpers --
+    def _skip_generic_params(self) -> None:
+        if not self.at("OP", "<"):
+            return
+        depth = 0
+        while not self.at("EOF"):
+            if self.at("OP", "<"):
+                depth += 1
+            elif self.at("OP", ">"):
+                depth -= 1
+                self.advance()
+                if depth == 0:
+                    return
+                continue
+            self.advance()
+
+    def _skip_type(self) -> None:
+        """Skip a Luau type expression."""
+        self._skip_single_type()
+        while self.at("OP", "|") or self.at("OP", "&"):
+            self.advance()
+            self._skip_single_type()
+
+    def _skip_single_type(self) -> None:
+        if self.at("OP", "|") or self.at("OP", "&"):
+            self.advance()
+        if self.at("ID", "typeof"):
+            self.advance()
+            if self.at("OP", "("):
+                self._skip_balanced("(", ")")
+        elif self.at("OP", "("):
+            self._skip_balanced("(", ")")
+            if self.at("OP", "->"):
+                self.advance()
+                self._skip_type()
+        elif self.at("OP", "{"):
+            self._skip_balanced("{", "}")
+        elif self.at("OP", "<"):
+            self._skip_generic_params()
+            if self.at("OP", "("):
+                self._skip_balanced("(", ")")
+                if self.at("OP", "->"):
+                    self.advance()
+                    self._skip_type()
+        elif self.at("ID") or self.at("KW", "nil") or self.at("KW", "true") or self.at("KW", "false") or self.at("STR"):
+            self.advance()
+            while self.at("OP", "."):
+                self.advance()
+                self.advance()
+            if self.at("OP", "<"):
+                self._skip_generic_params()
+        # Optional suffix '?'
+        while self.at("OP", "?"):
+            self.advance()
+
+    def _skip_balanced(self, open_op: str, close_op: str) -> None:
+        self.expect("OP", open_op)
+        depth = 1
+        while not self.at("EOF") and depth > 0:
+            if self.at("OP", open_op):
+                depth += 1
+            elif self.at("OP", close_op):
+                depth -= 1
+            self.advance()
+
+    def _skip_type_decl(self) -> None:
+        """Skip `type Foo<...> = ...` or `export type Foo<...> = ...`."""
+        if self.at("ID", "export"):
+            self.advance()
+        self.expect("ID", "type")
+        self.advance()  # type name
+        if self.at("OP", "<"):
+            self._skip_generic_params()
+        self.expect("OP", "=")
+        self._skip_type()
+        if self.at("OP", ";"):
+            self.advance()
+
+    def parse(self) -> List[Any]:
+        stmts = self.parse_block(set())
+        if not self.at("EOF"):
+            t = self.peek()
+            raise SyntaxError(f"Unexpected token ({t[0]}, {t[1]}) at line {t[2]}")
+        return stmts
+
+    def parse_block(self, stop_kws: set) -> List[Any]:
+        stmts: List[Any] = []
+        while not self.at("EOF"):
+            t = self.peek()
+            if t[0] == "KW" and t[1] in stop_kws:
+                break
+            if self.at("OP", ";"):
+                self.advance()
+                continue
+            stmt = self.parse_stmt()
+            if stmt is not None:
+                stmts.append(stmt)
+            if self.at("OP", ";"):
+                self.advance()
+        return stmts
+
+    def parse_stmt(self) -> Any:
+        # Luau type aliases
+        if self.at("ID", "type") and self.peek(1)[0] == "ID" and (
+            self.peek(2)[1] in ("=", "<")
+        ):
+            self._skip_type_decl()
+            return None
+        if self.at("ID", "export") and self.peek(1)[1] == "type":
+            self._skip_type_decl()
+            return None
+
+        if self.at("KW", "local"):
+            return self.parse_local()
+        if self.at("KW", "function"):
+            return self.parse_func_decl(is_local=False)
+        if self.at("KW", "if"):
+            return self.parse_if()
+        if self.at("KW", "for"):
+            return self.parse_for()
+        if self.at("KW", "while"):
+            return self.parse_while()
+        if self.at("KW", "repeat"):
+            return self.parse_repeat()
+        if self.at("KW", "do"):
+            self.advance()
+            body = self.parse_block({"end"})
+            self.expect("KW", "end")
+            return ("do", body)
+        if self.at("KW", "return"):
+            self.advance()
+            if self.at("EOF") or self.at("OP", ";") or (self.peek()[0] == "KW" and self.peek()[1] in ("end", "else", "elseif", "until")):
+                return ("return", [])
+            return ("return", self.parse_explist())
+        if self.at("KW", "break"):
+            self.advance()
+            return ("break",)
+        if self.at("KW", "continue"):
+            self.advance()
+            return ("continue",)
+
+        # Assignment or function call
+        expr = self.parse_prefixexp()
+        if self.at("OP", "=") or self.at("OP", ","):
+            targets = [expr]
+            while self.at("OP", ","):
+                self.advance()
+                targets.append(self.parse_prefixexp())
+            self.expect("OP", "=")
+            vals = self.parse_explist()
+            return ("assign", targets, vals)
+        # Compound assignments (+=, -=, *=, /=, %=, ^=, ..=)
+        for cop in ("+=", "-=", "*=", "/=", "%=", "^=", "..="):
+            if self.at("OP", cop):
+                self.advance()
+                val = self.parse_exp()
+                return ("cassign", cop[:-1], expr, val)
+        return ("callstmt", expr)
+
+    def parse_local(self) -> Any:
+        self.expect("KW", "local")
+        if self.at("KW", "function"):
+            return self.parse_func_decl(is_local=True)
+        names: List[str] = []
+        while True:
+            names.append(self.expect("ID")[1])
+            if self.at("OP", ":"):
+                self.advance()
+                self._skip_type()
+            if self.at("OP", ","):
+                self.advance()
+            else:
+                break
+        vals: List[Any] = []
+        if self.at("OP", "="):
+            self.advance()
+            vals = self.parse_explist()
+        return ("local", names, vals)
+
+    def parse_func_decl(self, is_local: bool) -> Any:
+        self.expect("KW", "function")
+        if is_local:
+            name_node: Any = self.expect("ID")[1]
+            is_method = False
+        else:
+            parts = [self.expect("ID")[1]]
+            while self.at("OP", "."):
+                self.advance()
+                parts.append(self.expect("ID")[1])
+            is_method = False
+            if self.at("OP", ":"):
+                self.advance()
+                parts.append(self.expect("ID")[1])
+                is_method = True
+            name_node = parts
+        func = self.parse_func_body(is_method=is_method)
+        return ("funcdecl", is_local, name_node, func)
+
+    def parse_func_body(self, is_method: bool = False) -> Any:
+        if self.at("OP", "<"):
+            self._skip_generic_params()
+        self.expect("OP", "(")
+        params: List[str] = []
+        if is_method:
+            params.append("self")
+        vararg = False
+        while not self.at("OP", ")"):
+            if self.at("OP", "..."):
+                self.advance()
+                vararg = True
+                if self.at("OP", ":"):
+                    self.advance()
+                    self._skip_type()
+                break
+            params.append(self.expect("ID")[1])
+            if self.at("OP", ":"):
+                self.advance()
+                self._skip_type()
+            if self.at("OP", ","):
+                self.advance()
+            else:
+                break
+        self.expect("OP", ")")
+        if self.at("OP", ":"):
+            self.advance()
+            self._skip_type()
+        body = self.parse_block({"end"})
+        self.expect("KW", "end")
+        return ("func", params, vararg, body)
+
+    def parse_if(self) -> Any:
+        self.expect("KW", "if")
+        branches: List[Tuple[Any, List[Any]]] = []
+        cond = self.parse_exp()
+        self.expect("KW", "then")
+        body = self.parse_block({"elseif", "else", "end"})
+        branches.append((cond, body))
+        while self.at("KW", "elseif"):
+            self.advance()
+            ec = self.parse_exp()
+            self.expect("KW", "then")
+            eb = self.parse_block({"elseif", "else", "end"})
+            branches.append((ec, eb))
+        else_body: Optional[List[Any]] = None
+        if self.at("KW", "else"):
+            self.advance()
+            else_body = self.parse_block({"end"})
+        self.expect("KW", "end")
+        return ("if", branches, else_body)
+
+    def parse_for(self) -> Any:
+        self.expect("KW", "for")
+        first = self.expect("ID")[1]
+        if self.at("OP", ":"):
+            self.advance()
+            self._skip_type()
+        if self.at("OP", "="):
+            self.advance()
+            start = self.parse_exp()
+            self.expect("OP", ",")
+            stop = self.parse_exp()
+            step: Any = None
+            if self.at("OP", ","):
+                self.advance()
+                step = self.parse_exp()
+            self.expect("KW", "do")
+            body = self.parse_block({"end"})
+            self.expect("KW", "end")
+            return ("fornum", first, start, stop, step, body)
+        else:
+            names = [first]
+            while self.at("OP", ","):
+                self.advance()
+                names.append(self.expect("ID")[1])
+                if self.at("OP", ":"):
+                    self.advance()
+                    self._skip_type()
+            self.expect("KW", "in")
+            iters = self.parse_explist()
+            self.expect("KW", "do")
+            body = self.parse_block({"end"})
+            self.expect("KW", "end")
+            return ("forin", names, iters, body)
+
+    def parse_while(self) -> Any:
+        self.expect("KW", "while")
+        cond = self.parse_exp()
+        self.expect("KW", "do")
+        body = self.parse_block({"end"})
+        self.expect("KW", "end")
+        return ("while", cond, body)
+
+    def parse_repeat(self) -> Any:
+        self.expect("KW", "repeat")
+        body = self.parse_block({"until"})
+        self.expect("KW", "until")
+        cond = self.parse_exp()
+        return ("repeat", body, cond)
+
+    def parse_explist(self) -> List[Any]:
+        exps = [self.parse_exp()]
+        while self.at("OP", ","):
+            self.advance()
+            exps.append(self.parse_exp())
+        return exps
+
+    # Precedence climbing
+    _BIN_PREC = {
+        "or": (1, 1),
+        "and": (2, 2),
+        "<": (3, 3), "<=": (3, 3), ">": (3, 3), ">=": (3, 3), "==": (3, 3), "~=": (3, 3),
+        "..": (4, 4),  # right-assoc handled below
+        "+": (5, 5), "-": (5, 5),
+        "*": (6, 6), "/": (6, 6), "//": (6, 6), "%": (6, 6),
+        "^": (8, 8),  # right-assoc handled below
+    }
+
+    def parse_exp(self, min_prec: int = 0) -> Any:
+        left = self.parse_unary()
+        # Luau type cast `::`
+        while self.at("OP", "::"):
+            self.advance()
+            self._skip_type()
+        while True:
+            t = self.peek()
+            op: Optional[str] = None
+            if t[0] == "KW" and t[1] in ("and", "or"):
+                op = t[1]
+            elif t[0] == "OP" and t[1] in self._BIN_PREC:
+                op = t[1]
+            if op is None:
+                break
+            prec = self._BIN_PREC[op][0]
+            if prec < min_prec:
+                break
+            self.advance()
+            next_min = prec if op in ("..", "^") else prec + 1
+            right = self.parse_exp(next_min)
+            left = ("binop", op, left, right)
+            while self.at("OP", "::"):
+                self.advance()
+                self._skip_type()
+        return left
+
+    def parse_unary(self) -> Any:
+        if self.at("KW", "not"):
+            self.advance()
+            return ("unop", "not", self.parse_exp(7))
+        if self.at("OP", "-"):
+            self.advance()
+            return ("unop", "-", self.parse_exp(7))
+        if self.at("OP", "#"):
+            self.advance()
+            return ("unop", "#", self.parse_exp(7))
+        if self.at("KW", "if"):
+            # Luau if-then-else expression
+            self.advance()
+            c = self.parse_exp()
+            self.expect("KW", "then")
+            t_exp = self.parse_exp()
+            elif_pairs: List[Tuple[Any, Any]] = []
+            while self.at("KW", "elseif"):
+                self.advance()
+                ec = self.parse_exp()
+                self.expect("KW", "then")
+                et = self.parse_exp()
+                elif_pairs.append((ec, et))
+            self.expect("KW", "else")
+            f_exp = self.parse_exp()
+            return ("ifexp", [(c, t_exp)] + elif_pairs, f_exp)
+        return self.parse_simple_exp()
+
+    def parse_simple_exp(self) -> Any:
+        t = self.peek()
+        if t[0] == "NUM":
+            self.advance()
+            return ("lit", t[1])
+        if t[0] == "STR":
+            self.advance()
+            return ("lit", t[1])
+        if t[0] == "KW":
+            if t[1] == "nil":
+                self.advance()
+                return ("lit", None)
+            if t[1] == "true":
+                self.advance()
+                return ("lit", True)
+            if t[1] == "false":
+                self.advance()
+                return ("lit", False)
+            if t[1] == "function":
+                self.advance()
+                return self.parse_func_body()
+        if self.at("OP", "..."):
+            self.advance()
+            return ("vararg",)
+        if self.at("OP", "{"):
+            return self.parse_table()
+        return self.parse_prefixexp()
+
+    def parse_prefixexp(self) -> Any:
+        if self.at("OP", "("):
+            self.advance()
+            node: Any = self.parse_exp()
+            self.expect("OP", ")")
+        else:
+            name = self.expect("ID")[1]
+            node = ("var", name)
+
+        while True:
+            if self.at("OP", "."):
+                self.advance()
+                key = self.expect("ID")[1]
+                node = ("index", node, ("lit", key))
+            elif self.at("OP", "["):
+                self.advance()
+                key_exp = self.parse_exp()
+                self.expect("OP", "]")
+                node = ("index", node, key_exp)
+            elif self.at("OP", ":"):
+                self.advance()
+                meth = self.expect("ID")[1]
+                args = self.parse_call_args()
+                node = ("method", node, meth, args)
+            elif self.at("OP", "(") or self.at("OP", "{") or self.at("STR"):
+                args = self.parse_call_args()
+                node = ("call", node, args)
+            else:
+                break
+        return node
+
+    def parse_call_args(self) -> List[Any]:
+        if self.at("OP", "("):
+            self.advance()
+            if self.at("OP", ")"):
+                self.advance()
+                return []
+            args = self.parse_explist()
+            self.expect("OP", ")")
+            return args
+        if self.at("OP", "{"):
+            return [self.parse_table()]
+        if self.at("STR"):
+            return [("lit", self.advance()[1])]
+        raise SyntaxError(f"Expected call arguments at line {self.peek()[2]}")
+
+    def parse_table(self) -> Any:
+        self.expect("OP", "{")
+        entries: List[Tuple[Optional[Any], Any]] = []
+        while not self.at("OP", "}"):
+            if self.at("OP", "["):
+                self.advance()
+                key_exp = self.parse_exp()
+                self.expect("OP", "]")
+                self.expect("OP", "=")
+                val_exp = self.parse_exp()
+                entries.append((key_exp, val_exp))
+            elif self.peek()[0] == "ID" and self.peek(1)[0] == "OP" and self.peek(1)[1] == "=":
+                kname = self.advance()[1]
+                self.advance()  # =
+                val_exp = self.parse_exp()
+                entries.append((("lit", kname), val_exp))
+            else:
+                val_exp = self.parse_exp()
+                entries.append((None, val_exp))
+            if self.at("OP", ",") or self.at("OP", ";"):
+                self.advance()
+            else:
+                break
+        self.expect("OP", "}")
+        return ("table", entries)
+
+
+# --- Luau Interpreter ---
+
+class _BreakSignal(Exception):
+    pass
+
+
+class _ContinueSignal(Exception):
+    pass
+
+
+class _ReturnSignal(Exception):
+    def __init__(self, val: Any) -> None:
+        self.val = val
+
+
+class _Env:
+    __slots__ = ("vars", "parent")
+
+    def __init__(self, parent: Optional[_Env] = None) -> None:
+        self.vars: Dict[str, Any] = {}
+        self.parent = parent
+
+    def get(self, name: str) -> Any:
+        env: Optional[_Env] = self
+        while env is not None:
+            if name in env.vars:
+                return env.vars[name]
+            env = env.parent
+        return None
+
+    def set_existing(self, name: str, val: Any) -> None:
+        env: Optional[_Env] = self
+        while env is not None:
+            if name in env.vars:
+                env.vars[name] = val
+                return
+            env = env.parent
+        # Global write
+        env_root = self
+        while env_root.parent is not None:
+            env_root = env_root.parent
+        env_root.vars[name] = val
+
+    def define(self, name: str, val: Any) -> None:
+        self.vars[name] = val
+
+
+class LuauClosure:
+    __slots__ = ("params", "vararg", "body", "env")
+
+    def __init__(self, params: List[str], vararg: bool, body: List[Any], env: _Env) -> None:
+        self.params = params
+        self.vararg = vararg
+        self.body = body
+        self.env = env
+
+
+class LuauInterpreter:
+    def __init__(self, max_steps: int = 500_000) -> None:
+        self.max_steps = max_steps
+        self.steps = 0
+        self.globals = _Env()
+        self._install_stdlib()
+
+    def _step(self) -> None:
+        self.steps += 1
+        if self.steps > self.max_steps:
+            raise RuntimeError("Luau execution step limit exceeded")
+
+    def _install_stdlib(self) -> None:
+        g = self.globals
+
+        # math table
+        m = LuaTable()
+        m.set("pi", math.pi)
+        m.set("huge", float("inf"))
+        m.set("inf", float("inf"))
+        m.set("abs", lambda x: abs(_lua_tonum(x)))
+        m.set("floor", lambda x: float("nan") if math.isnan(_lua_tonum(x)) else (float(_lua_tonum(x)) if math.isinf(_lua_tonum(x)) else math.floor(_lua_tonum(x))))
+        m.set("ceil", lambda x: float("nan") if math.isnan(_lua_tonum(x)) else (float(_lua_tonum(x)) if math.isinf(_lua_tonum(x)) else math.ceil(_lua_tonum(x))))
+        m.set("sqrt", lambda x: _safe_sqrt(_lua_tonum(x)))
+        m.set("sin", lambda x: float("nan") if not math.isfinite(_lua_tonum(x)) else math.sin(_lua_tonum(x)))
+        m.set("cos", lambda x: float("nan") if not math.isfinite(_lua_tonum(x)) else math.cos(_lua_tonum(x)))
+        m.set("tan", lambda x: float("nan") if not math.isfinite(_lua_tonum(x)) else math.tan(_lua_tonum(x)))
+        m.set("asin", lambda x: math.asin(_lua_tonum(x)) if -1.0 <= _lua_tonum(x) <= 1.0 else float("nan"))
+        m.set("acos", lambda x: math.acos(_lua_tonum(x)) if -1.0 <= _lua_tonum(x) <= 1.0 else float("nan"))
+        m.set("atan", lambda x: math.atan(_lua_tonum(x)))
+        m.set("atan2", lambda y, x: math.atan2(_lua_tonum(y), _lua_tonum(x)))
+        m.set("rad", lambda x: math.radians(_lua_tonum(x)))
+        m.set("deg", lambda x: math.degrees(_lua_tonum(x)))
+        m.set("exp", lambda x: float("inf") if _lua_tonum(x) > 709 else math.exp(_lua_tonum(x)))
+        m.set("log", lambda x, base=None: (
+            float("nan") if _lua_tonum(x) < 0 else (
+                float("-inf") if _lua_tonum(x) == 0 else (
+                    math.log(_lua_tonum(x)) if base is None else _safe_div(math.log(_lua_tonum(x)), math.log(_lua_tonum(base)))
+                )
+            )
+        ))
+        m.set("pow", lambda a, b: _safe_pow(_lua_tonum(a), _lua_tonum(b)))
+        m.set("min", lambda *args: min(_lua_tonum(a) for a in args))
+        m.set("max", lambda *args: max(_lua_tonum(a) for a in args))
+        m.set("clamp", lambda x, lo, hi: max(_lua_tonum(lo), min(_lua_tonum(hi), _lua_tonum(x))))
+        m.set("round", lambda x: float("nan") if not math.isfinite(_lua_tonum(x)) else round(_lua_tonum(x)))
+        m.set("sign", lambda x: 0 if _lua_tonum(x) == 0 else (1 if _lua_tonum(x) > 0 else (-1 if _lua_tonum(x) < 0 else float("nan"))))
+        m.set("fmod", lambda a, b: float("nan") if b == 0 else math.fmod(_lua_tonum(a), _lua_tonum(b)))
+        g.define("math", m)
+
+        # table library
+        tb = LuaTable()
+
+        def tbl_insert(t: LuaTable, a: Any, b: Any = None) -> None:
+            if not isinstance(t, LuaTable):
+                return
+            ln = t.length()
+            if b is None:
+                t.set(ln + 1, a)
+            else:
+                idx = int(a)
+                for k in range(ln, idx - 1, -1):
+                    t.set(k + 1, t.get(k))
+                t.set(idx, b)
+
+        def tbl_remove(t: LuaTable, pos: Any = None) -> Any:
+            if not isinstance(t, LuaTable):
+                return None
+            ln = t.length()
+            if ln == 0:
+                return None
+            idx = ln if pos is None else int(pos)
+            val = t.get(idx)
+            for k in range(idx, ln):
+                t.set(k, t.get(k + 1))
+            t.set(ln, None)
+            return val
+
+        def tbl_concat(t: LuaTable, sep: str = "", i: int = 1, j: Optional[int] = None) -> str:
+            if not isinstance(t, LuaTable):
+                return ""
+            end = t.length() if j is None else int(j)
+            return str(sep).join(str(t.get(k, "")) for k in range(int(i), end + 1))
+
+        def tbl_clone(t: LuaTable) -> LuaTable:
+            nt = LuaTable()
+            if isinstance(t, LuaTable):
+                for k, v in t.raw_items():
+                    nt.set(k, v)
+            return nt
+
+        def tbl_find(t: LuaTable, needle: Any, init: int = 1) -> Optional[int]:
+            if not isinstance(t, LuaTable):
+                return None
+            ln = t.length()
+            for k in range(int(init), ln + 1):
+                if t.get(k) == needle:
+                    return k
+            return None
+
+        def tbl_unpack(t: LuaTable, i: int = 1, j: Optional[int] = None) -> Any:
+            if not isinstance(t, LuaTable):
+                return MultiVal(())
+            end = t.length() if j is None else int(j)
+            return MultiVal(tuple(t.get(k) for k in range(int(i), end + 1)))
+
+        def tbl_clear(t: LuaTable) -> None:
+            if isinstance(t, LuaTable):
+                t._map.clear()
+                t._keys.clear()
+
+        tb.set("insert", tbl_insert)
+        tb.set("remove", tbl_remove)
+        tb.set("concat", tbl_concat)
+        tb.set("clone", tbl_clone)
+        tb.set("find", tbl_find)
+        tb.set("unpack", tbl_unpack)
+        tb.set("clear", tbl_clear)
+        g.define("table", tb)
+
+        # string library
+        st = LuaTable()
+
+        def str_find(s: str, pat: str, init: int = 1, plain: bool = False) -> Any:
+            s = str(s)
+            pat = str(pat)
+            idx0 = int(init) - 1 if int(init) > 0 else max(0, len(s) + int(init))
+            pos = s.find(pat, idx0)
+            if pos == -1:
+                return None
+            return MultiVal((pos + 1, pos + len(pat)))
+
+        st.set("find", str_find)
+        st.set("sub", lambda s, i, j=None: str(s)[(int(i) - 1 if int(i) > 0 else int(i)):(None if j is None else (int(j) if int(j) >= 0 else (len(str(s)) + int(j) + 1)))])
+        st.set("len", lambda s: len(str(s)))
+        st.set("lower", lambda s: str(s).lower())
+        st.set("upper", lambda s: str(s).upper())
+        st.set("rep", lambda s, n: str(s) * max(0, int(n)))
+        st.set("reverse", lambda s: str(s)[::-1])
+        st.set("format", lambda fmt, *args: _lua_format(str(fmt), args))
+        g.define("string", st)
+
+        # Core builtins
+        def _ipairs_iter(t: LuaTable) -> Any:
+            state = [0]
+
+            def nxt(_s: Any = None, _k: Any = None) -> Any:
+                state[0] += 1
+                v = t.get(state[0]) if isinstance(t, LuaTable) else None
+                if v is None:
+                    return None
+                return MultiVal((state[0], v))
+
+            return MultiVal((nxt, t, 0))
+
+        def _pairs_iter(t: LuaTable) -> Any:
+            items = t.raw_items() if isinstance(t, LuaTable) else []
+            idx = [0]
+
+            def nxt(_s: Any = None, _k: Any = None) -> Any:
+                if idx[0] >= len(items):
+                    return None
+                k, v = items[idx[0]]
+                idx[0] += 1
+                return MultiVal((k, v))
+
+            return MultiVal((nxt, t, None))
+
+        def _lua_type(v: Any) -> str:
+            if v is None:
+                return "nil"
+            if isinstance(v, bool):
+                return "boolean"
+            if isinstance(v, (int, float)):
+                return "number"
+            if isinstance(v, str):
+                return "string"
+            if isinstance(v, LuaTable):
+                return "table"
+            if isinstance(v, LuauClosure) or callable(v):
+                return "function"
+            return "userdata"
+
+        def _tonumber(v: Any, base: Any = None) -> Optional[float]:
+            try:
+                if base is not None:
+                    return float(int(str(v).strip(), int(base)))
+                return _lua_tonum(v)
+            except (ValueError, TypeError):
+                return None
+
