@@ -1398,3 +1398,548 @@ def build_astrolabe_and_beacon(mats: dict[str, bpy.types.Material]) -> None:
             location=tuple(pin_center),
             rotation=trunnion_rot,
         )
+        # Inner bearing flange seated cleanly outside Astro_InnerEquatorial outer edge (r=1.352..1.400)
+        make_object(
+            f"Astro_TrunnionFlangeInner_{side_idx}",
+            build_cylinder_frustum(8, 0.072, 0.068, -0.024, 0.024),
+            mats["brass_satin"],
+            smooth=True,
+            location=tuple(center + trunnion_axis * (s * 1.376)),
+            rotation=trunnion_rot,
+        )
+        # Outer bearing flange seated against Astro_EclipticRing inner edge (r=1.52..1.57)
+        make_object(
+            f"Astro_TrunnionFlangeOuter_{side_idx}",
+            build_cylinder_frustum(8, 0.072, 0.068, -0.024, 0.024),
+            mats["brass_satin"],
+            smooth=True,
+            location=tuple(center + trunnion_axis * (s * 1.545)),
+            rotation=trunnion_rot,
+        )
+
+    # Crystal Core Equatorial Brass Belt (aligned with inner ring spokes so ZERO floating parts)
+    make_object(
+        "Core_BrassBelt",
+        build_beveled_ring(20, 0.54, 0.63, -0.075, 0.075, bevel=0.016),
+        mats["brass_bright"],
+        smooth=True,
+        location=tuple(center),
+        rotation=inner_rot,
+    )
+
+    # Central Sky-Portal Crystal Core (crisp faceted cyan-glowing bipyramid)
+    make_object(
+        "Core_Crystal",
+        build_crystal_bipyramid(8, 0.49, 0.96, waist_half=0.22, twist_rad=0.18),
+        mats["crystal_cyan"],
+        smooth=False,
+        location=tuple(center),
+    )
+    # Subtle warm gold inner equatorial halo ring around the crystal
+    make_object(
+        "Core_GoldHalo",
+        build_beveled_ring(20, 0.70, 0.76, -0.025, 0.025, bevel=0.008),
+        mats["gold_glow"],
+        smooth=True,
+        location=tuple(center),
+        rotation=inner_rot,
+    )
+    # 4 Thin radial brass struts anchoring Core_GoldHalo directly to Core_BrassBelt
+    # (placed at 0/90/180/270 deg, cleanly clear of the 45-deg spoke arms)
+    for i in range(4):
+        ang = i * math.pi / 2.0
+        local_dir = Vector((math.cos(ang), math.sin(ang), 0.0))
+        world_dir = rot_mat @ local_dir
+        p_in = center + world_dir * 0.61
+        p_out = center + world_dir * 0.73
+        make_object(
+            f"Core_HaloStrut_{i}",
+            build_rect_bar(p_in, p_out, 0.028, 0.028, up_hint=n_inn),
+            mats["brass_bright"],
+            smooth=False,
+        )
+
+    # Summit Beacon Finial rising directly from top of Outer Meridian Ring (z=5.76 to z=7.90)
+    make_object(
+        "Beacon_Socket",
+        build_cylinder_frustum(16, 0.238, 0.190, 5.76, 6.02),
+        mats["brass_satin"],
+        smooth=True,
+    )
+    make_object(
+        "Beacon_Adapter",
+        build_cylinder_frustum(16, 0.208, 0.164, 6.022, 6.105),
+        mats["brass_bright"],
+        smooth=True,
+    )
+    make_object(
+        "Beacon_Collar",
+        build_beveled_ring(16, 0.128, 0.208, 6.107, 6.178, bevel=0.012),
+        mats["brass_satin"],
+        smooth=True,
+    )
+    make_object(
+        "Beacon_SpireShaft",
+        build_cylinder_frustum(16, 0.162, 0.114, 6.180, 7.06),
+        mats["brass_satin"],
+        smooth=True,
+    )
+    # 4 Sculpted ornamental brass fins flanking the thickened spire & upper collar for a balanced summit silhouette
+    for i in range(4):
+        ang = i * math.pi / 2.0 + math.pi / 4.0
+        ca, sa = math.cos(ang), math.sin(ang)
+        d_xy = Vector((ca, sa, 0.0))
+        p_bot = d_xy * 0.168 + Vector((0.0, 0.0, 6.16))
+        p_mid = d_xy * 0.255 + Vector((0.0, 0.0, 6.60))
+        p_mid2 = d_xy * 0.245 + Vector((0.0, 0.0, 6.96))
+        p_top = d_xy * 0.165 + Vector((0.0, 0.0, 7.12))
+        make_object(
+            f"Beacon_OrnamentFin_{i}",
+            build_continuous_loft_curve(
+                p_bot, p_mid, p_mid2, p_top, steps=6, radii_xy=(0.036, 0.018), taper_end=0.80, profile_sides=6
+            ),
+            mats["brass_bright"],
+            smooth=True,
+        )
+    # Sculpted upper brass cradle collar anchoring the crystal prongs firmly to the thickened spire shaft
+    make_object(
+        "Beacon_UpperCollar",
+        build_beveled_ring(16, 0.082, 0.204, 7.04, 7.17, bevel=0.015),
+        mats["brass_bright"],
+        smooth=True,
+    )
+    make_object(
+        "Beacon_EmitterRing",
+        build_beveled_ring(14, 0.105, 0.178, 7.172, 7.212, bevel=0.008),
+        mats["crystal_core_bright"],
+        smooth=True,
+    )
+    # Sculpted recessed brass cradle cup sitting cleanly below the lower half of the summit crystal
+    make_object(
+        "Beacon_CradleCup",
+        build_beveled_ring(20, 0.155, 0.248, 7.215, 7.285, bevel=0.012),
+        mats["brass_satin"],
+        smooth=True,
+    )
+    # Summit Sky-Portal Crystal Jewel (bottom tip at 7.10, lower waist at 7.405, upper waist at 7.595, top tip at 7.90)
+    make_object(
+        "Beacon_Jewel",
+        build_crystal_bipyramid(8, 0.23, 0.40, waist_half=0.095, twist_rad=0.15),
+        mats["crystal_core_bright"],
+        smooth=False,
+        location=(0.0, 0.0, 7.50),
+    )
+    # 4 Brass crown prongs cradling the lower facets of the summit jewel up to z=7.36 (below lower waist)
+    for i in range(4):
+        ang = i * math.pi / 2.0 + math.pi / 4.0
+        ca, sa = math.cos(ang), math.sin(ang)
+        make_object(
+            f"Beacon_Prong_{i}",
+            build_rect_bar(Vector((0.125 * ca, 0.125 * sa, 7.09)), Vector((0.235 * ca, 0.235 * sa, 7.36)), 0.042, 0.040),
+            mats["brass_bright"],
+            smooth=False,
+        )
+    # Slightly thickened tilted brass retaining ring framing the jewel diagonally so it reads clearly at hero distance
+    halo_center = Vector((0.0, 0.0, 7.48))
+    halo_euler = Euler((math.radians(28.0), math.radians(-14.0), math.radians(18.0)), "XYZ")
+    halo_mat = halo_euler.to_matrix()
+    make_object(
+        "Beacon_RetainHalo",
+        build_beveled_ring(24, 0.292, 0.358, -0.030, 0.030, bevel=0.010),
+        mats["brass_bright"],
+        smooth=True,
+        location=tuple(halo_center),
+        rotation=tuple(halo_euler),
+    )
+    # 2 Slim angled brass struts anchoring Beacon_RetainHalo cleanly down into Beacon_CradleCup
+    for s_idx, ang_local in enumerate((-math.pi / 2.0, math.pi / 2.0)):
+        pt_ring = halo_center + (halo_mat @ Vector((0.322 * math.cos(ang_local), 0.322 * math.sin(ang_local), 0.0)))
+        dir_xy = Vector((pt_ring.x, pt_ring.y, 0.0)).normalized()
+        pt_cup = dir_xy * 0.205 + Vector((0.0, 0.0, 7.255))
+        make_object(
+            f"Beacon_HaloSupport_{s_idx}",
+            build_rect_bar(pt_cup, pt_ring, 0.026, 0.026),
+            mats["brass_satin"],
+            smooth=False,
+        )
+
+    # Delicate translucent vertical Sky-Portal light column rising from pedestal emitter toward summit jewel
+    # Open-ended shells, zero shadows, edge-faded via Layer Weight so crystal core remains razor-crisp
+    beam_inner = make_object(
+        "SkyPortal_BeamColumn",
+        build_open_frustum(16, 0.145, 0.072, 1.90, 7.20),
+        mats["portal_beam_inner"],
+        smooth=True,
+    )
+    beam_outer = make_object(
+        "SkyPortal_BeamHalo",
+        build_open_frustum(16, 0.34, 0.155, 1.90, 7.12),
+        mats["portal_beam_outer"],
+        smooth=True,
+    )
+    # Upward-fading ethereal Sky-Portal projection beam emerging past Beacon_Jewel (top tip z=7.90, ceiling z_max<=11.0)
+    upper_beam = make_object(
+        "SkyPortal_UpperBeam",
+        build_open_frustum(14, 0.068, 0.150, 7.66, 10.60),
+        mats["portal_beam_upper"],
+        smooth=True,
+    )
+    upper_halo = make_object(
+        "SkyPortal_UpperBeamHalo",
+        build_open_frustum(14, 0.145, 0.340, 7.66, 10.50),
+        mats["portal_beam_upper_halo"],
+        smooth=True,
+    )
+    for b_obj in (beam_inner, beam_outer, upper_beam, upper_halo):
+        b_obj.visible_shadow = False
+
+
+# ---------------------------------------------------------------------------
+# World, Lighting & Cameras
+# ---------------------------------------------------------------------------
+def setup_world_and_lighting(scene: bpy.types.Scene) -> None:
+    world = bpy.data.worlds.new("LandmarkStudioWorld")
+    scene.world = world
+    world.use_nodes = True
+    if hasattr(world, "cycles") and hasattr(world.cycles, "sampling_method"):
+        world.cycles.sampling_method = "NONE"
+    nt = world.node_tree
+    nt.nodes.clear()
+
+    out = nt.nodes.new("ShaderNodeOutputWorld")
+    mix = nt.nodes.new("ShaderNodeMixShader")
+    lp = nt.nodes.new("ShaderNodeLightPath")
+
+    # Camera background: Window.Y gradient (works cleanly in both PERSP and ORTHO!)
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].position = 0.0
+    ramp.color_ramp.elements[0].color = (0.022, 0.036, 0.072, 1.0)
+    ramp.color_ramp.elements[1].position = 1.0
+    ramp.color_ramp.elements[1].color = (0.076, 0.124, 0.220, 1.0)
+    bg_cam = nt.nodes.new("ShaderNodeBackground")
+    bg_cam.inputs["Strength"].default_value = 1.0
+
+    # Non-camera studio reflection background: rich warm-amber / cool-sapphire Generated.Z gradient
+    sep_env = nt.nodes.new("ShaderNodeSeparateXYZ")
+    ramp_env = nt.nodes.new("ShaderNodeValToRGB")
+    cr_env = ramp_env.color_ramp
+    cr_env.interpolation = "LINEAR"
+    cr_env.elements[0].position = 0.0
+    cr_env.elements[0].color = (0.14, 0.19, 0.29, 1.0)
+    cr_env.elements[1].position = 1.0
+    cr_env.elements[1].color = (0.30, 0.44, 0.66, 1.0)
+    stop_horizon = cr_env.elements.new(0.42)
+    stop_horizon.color = (0.82, 0.54, 0.22, 1.0)
+    stop_upper = cr_env.elements.new(0.70)
+    stop_upper.color = (1.0, 0.88, 0.56, 1.0)
+    bg_env = nt.nodes.new("ShaderNodeBackground")
+    bg_env.inputs["Strength"].default_value = 1.12
+
+    nt.links.new(tc.outputs["Window"], sep.inputs["Vector"])
+    nt.links.new(sep.outputs["Y"], ramp.inputs["Fac"])
+    nt.links.new(ramp.outputs["Color"], bg_cam.inputs["Color"])
+    nt.links.new(tc.outputs["Generated"], sep_env.inputs["Vector"])
+    nt.links.new(sep_env.outputs["Z"], ramp_env.inputs["Fac"])
+    nt.links.new(ramp_env.outputs["Color"], bg_env.inputs["Color"])
+    nt.links.new(lp.outputs["Is Camera Ray"], mix.inputs["Fac"])
+    nt.links.new(bg_env.outputs["Background"], mix.inputs[1])
+    nt.links.new(bg_cam.outputs["Background"], mix.inputs[2])
+    nt.links.new(mix.outputs["Shader"], out.inputs["Surface"])
+
+    def add_sun(name: str, rot_deg: tuple[float, float, float], color: tuple[float, float, float], energy: float, angle_deg: float) -> None:
+        ld = bpy.data.lights.new(name=name, type="SUN")
+        ld.color = color
+        ld.energy = energy
+        ld.angle = math.radians(angle_deg)
+        lo = bpy.data.objects.new(name=name, object_data=ld)
+        lo.rotation_euler = Euler(tuple(math.radians(a) for a in rot_deg), "XYZ")
+        bpy.context.collection.objects.link(lo)
+
+    def add_area(
+        name: str,
+        loc: tuple[float, float, float],
+        target: tuple[float, float, float],
+        size: float,
+        color: tuple[float, float, float],
+        energy: float,
+    ) -> None:
+        ld = bpy.data.lights.new(name=name, type="AREA")
+        ld.shape = "SQUARE"
+        ld.size = size
+        ld.color = color
+        ld.energy = energy
+        lo = bpy.data.objects.new(name=name, object_data=ld)
+        lo.location = Vector(loc)
+        direction = Vector(target) - Vector(loc)
+        lo.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+        bpy.context.collection.objects.link(lo)
+
+    def add_point(
+        name: str,
+        loc: tuple[float, float, float],
+        color: tuple[float, float, float],
+        energy: float,
+        radius: float,
+    ) -> None:
+        ld = bpy.data.lights.new(name=name, type="POINT")
+        ld.color = color
+        ld.energy = energy
+        ld.shadow_soft_size = radius
+        lo = bpy.data.objects.new(name=name, object_data=ld)
+        lo.location = Vector(loc)
+        bpy.context.collection.objects.link(lo)
+
+    # Clean low-variance studio rig (directional SUN key + twin soft SUN fills eliminate 16m AREA-light Monte Carlo noise!)
+    add_sun("KeySun", (46.0, 0.0, 22.0), (1.0, 0.94, 0.84), 2.55, 7.5)
+    add_sun("FillSun_W", (44.0, 0.0, -78.0), (0.86, 0.92, 1.0), 0.68, 12.0)
+    add_sun("FillSun_E", (46.0, 0.0, 108.0), (1.0, 0.93, 0.84), 0.72, 12.0)
+    add_point("CoreGlow_Point", (0.0, 0.0, 3.85), (0.08, 0.82, 1.0), 110.0, 0.35)
+    add_point("BeaconGlow_Point", (0.0, 0.0, 7.50), (0.12, 0.86, 1.0), 34.0, 0.24)
+    add_point("GroundBounce_Cyan", (0.0, 0.0, 1.35), (0.10, 0.80, 1.0), 28.0, 0.55)
+
+
+def setup_compositor(scene: bpy.types.Scene) -> None:
+    scene.use_nodes = True
+    nt = scene.node_tree
+    nt.nodes.clear()
+    rl = nt.nodes.new("CompositorNodeRLayers")
+    # Subtle edge-preserving BilateralBlur driven by the Image itself so dark stone stays smooth
+    # while coplanar brass inlays, ashlar seams, crystal facets, and button glyphs remain razor-sharp.
+    bblur = nt.nodes.new("CompositorNodeBilateralblur")
+    bblur.iterations = 1
+    bblur.sigma_color = 0.045
+    bblur.sigma_space = 1.3
+
+    glare = nt.nodes.new("CompositorNodeGlare")
+    glare.glare_type = "FOG_GLOW"
+    glare.quality = "MEDIUM"
+    glare.mix = -0.44
+    glare.threshold = 1.15
+    glare.size = 7
+    comp = nt.nodes.new("CompositorNodeComposite")
+
+    nt.links.new(rl.outputs["Image"], bblur.inputs["Image"])
+    nt.links.new(rl.outputs["Image"], bblur.inputs["Determinator"])
+    nt.links.new(bblur.outputs["Image"], glare.inputs["Image"])
+    nt.links.new(glare.outputs["Image"], comp.inputs["Image"])
+
+
+def configure_cycles(scene: bpy.types.Scene) -> None:
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    scene.cycles.use_denoising = False
+    scene.cycles.use_adaptive_sampling = True
+    scene.cycles.adaptive_threshold = 0.025
+    scene.cycles.adaptive_min_samples = 12
+    scene.cycles.samples = 48
+    scene.cycles.max_bounces = 0
+    scene.cycles.diffuse_bounces = 0
+    scene.cycles.glossy_bounces = 0
+    scene.cycles.transmission_bounces = 0
+    scene.cycles.volume_bounces = 0
+    scene.cycles.transparent_max_bounces = 4
+    scene.cycles.caustics_reflective = False
+    scene.cycles.caustics_refractive = False
+    scene.cycles.sample_clamp_direct = 3.2
+    scene.cycles.sample_clamp_indirect = 0.8
+    scene.view_layers[0].use_pass_normal = True
+    scene.render.use_persistent_data = True
+    scene.render.resolution_x = 512
+    scene.render.resolution_y = 512
+    scene.render.resolution_percentage = 100
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGB"
+    scene.view_settings.view_transform = "Filmic"
+    scene.view_settings.look = "Medium High Contrast"
+    scene.view_settings.exposure = -0.04
+
+
+def make_camera(
+    name: str,
+    loc: tuple[float, float, float],
+    target: tuple[float, float, float],
+    cam_type: str = "PERSP",
+    lens: float = 36.0,
+    ortho_scale: float = 11.0,
+    up_axis: str = "Y",
+) -> bpy.types.Object:
+    cd = bpy.data.cameras.new(name)
+    cd.type = cam_type
+    if cam_type == "PERSP":
+        cd.lens = lens
+    else:
+        cd.ortho_scale = ortho_scale
+    cd.clip_start = 0.1
+    cd.clip_end = 100.0
+    co = bpy.data.objects.new(name, cd)
+    co.location = Vector(loc)
+    direction = Vector(target) - Vector(loc)
+    co.rotation_euler = direction.to_track_quat("-Z", up_axis).to_euler()
+    bpy.context.collection.objects.link(co)
+    return co
+
+
+def render_views(scene: bpy.types.Scene, render_dir: Path) -> None:
+    render_dir.mkdir(parents=True, exist_ok=True)
+    cameras = [
+        ("hero_3q.png", make_camera("Cam_Hero", (5.5, -11.9, 6.7), (0.0, 0.35, 2.75), "PERSP", lens=35.0)),
+        ("top_down.png", make_camera("Cam_Top", (0.0, 0.0, 15.0), (0.0, 0.0, 0.0), "ORTHO", ortho_scale=11.4, up_axis="Y")),
+        # True level horizontal orthographic side profile
+        ("side_elev.png", make_camera("Cam_Side", (13.5, 0.0, 3.45), (0.0, 0.0, 3.45), "ORTHO", ortho_scale=10.6, up_axis="Y")),
+        # Tighter lower grazing angle focused on Astro_Beam pad, brass collar, center glyph, and floor runner
+        ("button_closeup.png", make_camera("Cam_Buttons", (-4.65, -4.35, 1.15), (-2.75, -1.72, 0.12), "PERSP", lens=42.0)),
+    ]
+    for filename, cam in cameras:
+        scene.camera = cam
+        scene.render.filepath = str(render_dir / filename)
+        bpy.ops.render.render(write_still=True)
+
+
+def export_glb(out_glb: Path) -> None:
+    out_glb.parent.mkdir(parents=True, exist_ok=True)
+    bpy.ops.object.select_all(action="DESELECT")
+    for obj in bpy.context.collection.objects:
+        if obj.type == "MESH":
+            obj.select_set(True)
+    bpy.ops.export_scene.gltf(
+        filepath=str(out_glb),
+        export_format="GLB",
+        use_selection=True,
+        export_yup=True,
+        export_apply=True,
+        export_materials="EXPORT",
+    )
+
+
+def main() -> None:
+    args = parse_args()
+    clear_scene()
+    scene = bpy.context.scene
+
+    mats = {
+        "basalt_dark": make_slate_mat(
+            "Mat_BasaltDark",
+            (0.048, 0.056, 0.074, 1.0),
+            roughness_min=0.80,
+            roughness_max=0.87,
+            noise_scale=52.0,
+        ),
+        "deck_slate": make_radial_slate_mat(
+            "Mat_DeckSlate",
+            base_color=(0.046, 0.054, 0.072, 1.0),
+            seam_color=(0.018, 0.022, 0.032, 1.0),
+            alt_color=(0.072, 0.084, 0.112, 1.0),
+            ring_count=5.0,
+            deck_radius=4.6,
+            sector_count=16.0,
+            roughness_face=0.85,
+            roughness_seam=0.92,
+        ),
+        "portal_beam_inner": make_portal_beam_mat(
+            "Mat_PortalBeamInner",
+            color=(0.18, 0.88, 1.0, 1.0),
+            emission_strength=3.0,
+            peak_opacity=0.22,
+            edge_power=2.2,
+        ),
+        "portal_beam_outer": make_portal_beam_mat(
+            "Mat_PortalBeamOuter",
+            color=(0.06, 0.68, 0.98, 1.0),
+            emission_strength=2.0,
+            peak_opacity=0.09,
+            edge_power=2.6,
+        ),
+        "portal_beam_upper": make_portal_beam_mat(
+            "Mat_PortalBeamUpper",
+            color=(0.20, 0.90, 1.0, 1.0),
+            emission_strength=2.8,
+            peak_opacity=0.17,
+            edge_power=2.3,
+            upward_fade=True,
+        ),
+        "portal_beam_upper_halo": make_portal_beam_mat(
+            "Mat_PortalBeamUpperHalo",
+            color=(0.08, 0.72, 1.0, 1.0),
+            emission_strength=1.9,
+            peak_opacity=0.075,
+            edge_power=2.6,
+            upward_fade=True,
+        ),
+        "stone_trim": make_pbr_mat("Mat_StoneTrim", (0.088, 0.102, 0.132, 1.0), metallic=0.0, roughness=0.72),
+        "brass_satin": make_pbr_mat("Mat_BrassSatin", (0.87, 0.63, 0.22, 1.0), metallic=0.92, roughness=0.25),
+        "brass_bright": make_pbr_mat("Mat_BrassBright", (0.96, 0.74, 0.30, 1.0), metallic=0.96, roughness=0.19),
+        "bronze_dark": make_pbr_mat("Mat_BronzeDark", (0.14, 0.085, 0.038, 1.0), metallic=0.86, roughness=0.34),
+        "crystal_cyan": make_crystal_mat(
+            "Mat_CrystalCyan",
+            outer_color=(0.01, 0.16, 0.44, 1.0),
+            mid_color=(0.02, 0.56, 0.90, 1.0),
+            core_color=(0.18, 0.90, 1.0, 1.0),
+            emission_strength=0.72,
+            metallic=0.18,
+            roughness=0.12,
+            clearcoat=1.0,
+            clearcoat_roughness=0.03,
+        ),
+        "crystal_core_bright": make_crystal_mat(
+            "Mat_CrystalCoreBright",
+            outer_color=(0.02, 0.34, 0.72, 1.0),
+            mid_color=(0.06, 0.76, 0.98, 1.0),
+            core_color=(0.30, 0.95, 1.0, 1.0),
+            emission_strength=1.35,
+            metallic=0.12,
+            roughness=0.10,
+            clearcoat=1.0,
+            clearcoat_roughness=0.02,
+        ),
+        "gold_glow": make_pbr_mat(
+            "Mat_GoldGlow",
+            (0.98, 0.56, 0.06, 1.0),
+            metallic=0.1,
+            roughness=0.2,
+            emission_color=(1.0, 0.58, 0.08, 1.0),
+            emission_strength=2.3,
+        ),
+        "pad_cyan": make_pbr_mat(
+            "Mat_PadCyan",
+            (0.01, 0.58, 1.0, 1.0),
+            metallic=0.0,
+            roughness=0.24,
+            emission_color=(0.01, 0.64, 1.0, 1.0),
+            emission_strength=1.9,
+        ),
+        "pad_gold": make_pbr_mat(
+            "Mat_PadGold",
+            (0.88, 0.28, 0.008, 1.0),
+            metallic=0.0,
+            roughness=0.24,
+            emission_color=(0.98, 0.32, 0.012, 1.0),
+            emission_strength=1.55,
+        ),
+        "pad_emerald": make_pbr_mat(
+            "Mat_PadEmerald",
+            (0.01, 0.72, 0.16, 1.0),
+            metallic=0.0,
+            roughness=0.24,
+            emission_color=(0.01, 0.76, 0.18, 1.0),
+            emission_strength=1.9,
+        ),
+    }
+
+    build_dais_and_inlays(mats)
+    build_button_pads(mats)
+    build_rear_lantern_piers(mats)
+    build_pedestal_and_buttresses(mats)
+    build_astrolabe_and_beacon(mats)
+
+    setup_world_and_lighting(scene)
+    setup_compositor(scene)
+    configure_cycles(scene)
+
+    export_glb(args.out_glb)
+    render_views(scene, args.render_dir)
+
+
+if __name__ == "__main__":
+    main()
