@@ -1,0 +1,750 @@
+#!/usr/bin/env python3
+"""
+Pure Python 3 stdlib GLB 3D Z-fighting & Luau Block Pack Auditor.
+Zero third-party packages, zero subprocess / os.system / os.popen calls.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import struct
+import sys
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+GLB_MAGIC = b"glTF"
+CHUNK_JSON = 0x4E4F534A
+CHUNK_BIN = 0x004E4942
+
+COMP_BYTE = 5120
+COMP_UBYTE = 5121
+COMP_SHORT = 5122
+COMP_USHORT = 5123
+COMP_UINT = 5125
+COMP_FLOAT = 5126
+
+COMP_FMT = {
+    COMP_BYTE: ("b", 1),
+    COMP_UBYTE: ("B", 1),
+    COMP_SHORT: ("h", 2),
+    COMP_USHORT: ("H", 2),
+    COMP_UINT: ("I", 4),
+    COMP_FLOAT: ("f", 4),
+}
+
+TYPE_COUNT = {
+    "SCALAR": 1,
+    "VEC2": 2,
+    "VEC3": 3,
+    "VEC4": 4,
+    "MAT2": 4,
+    "MAT3": 9,
+    "MAT4": 16,
+}
+
+COS_TILT_TOL = math.cos(math.radians(1.0))  # Rejects clearly tilted faces (e.g. 5 deg), allows tiny tilts (e.g. 0.01 deg)
+DEGEN_AREA_TOL = 1e-9
+OVERLAP_AREA_TOL_BLOCK = 1e-4
+
+# Bounds for maze block presets
+OOB_X_LIMIT = 40.0
+OOB_Z_LIMIT = 40.0
+OOB_Y_MIN = -18.0
+OOB_Y_MAX = 56.0
+
+
+# ---------------------------------------------------------------------------
+# Safe Math & 4x4 Column-Major Matrix Helpers
+# ---------------------------------------------------------------------------
+
+def _is_finite(x: float) -> bool:
+    return math.isfinite(x)
+
+
+def _mat4_identity() -> Tuple[float, ...]:
+    return (
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    )
+
+
+def _mat4_mul(a: Sequence[float], b: Sequence[float]) -> Tuple[float, ...]:
+    """Multiply two column-major 4x4 matrices: result = a @ b."""
+    out = [0.0] * 16
+    for col in range(4):
+        bc = col * 4
+        b0, b1, b2, b3 = b[bc], b[bc + 1], b[bc + 2], b[bc + 3]
+        out[bc] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3
+        out[bc + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3
+        out[bc + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3
+        out[bc + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3
+    return tuple(out)
+
+
+def _mat4_from_trs(
+    t: Sequence[float],
+    r: Sequence[float],
+    s: Sequence[float],
+) -> Tuple[float, ...]:
+    """Build column-major 4x4 matrix from translation, xyzw quaternion, and scale."""
+    tx, ty, tz = float(t[0]), float(t[1]), float(t[2])
+    qx, qy, qz, qw = float(r[0]), float(r[1]), float(r[2]), float(r[3])
+    sx, sy, sz = float(s[0]), float(s[1]), float(s[2])
+
+    # Safe quaternion normalization
+    qmag = max(abs(qx), abs(qy), abs(qz), abs(qw))
+    if not _is_finite(qmag):
+        return (float("nan"),) * 16
+    if qmag == 0.0:
+        qx, qy, qz, qw = 0.0, 0.0, 0.0, 1.0
+    else:
+        nx, ny, nz, nw = qx / qmag, qy / qmag, qz / qmag, qw / qmag
+        qlen = math.sqrt(nx * nx + ny * ny + nz * nz + nw * nw)
+        if qlen == 0.0 or not _is_finite(qlen):
+            qx, qy, qz, qw = 0.0, 0.0, 0.0, 1.0
+        else:
+            qx, qy, qz, qw = nx / qlen, ny / qlen, nz / qlen, nw / qlen
+
+    xx = qx * qx
+    yy = qy * qy
+    zz = qz * qz
+    xy = qx * qy
+    xz = qx * qz
+    yz = qy * qz
+    wx = qw * qx
+    wy = qw * qy
+    wz = qw * qz
+
+    return (
+        (1.0 - 2.0 * (yy + zz)) * sx, (2.0 * (xy + wz)) * sx,       (2.0 * (xz - wy)) * sx,       0.0,
+        (2.0 * (xy - wz)) * sy,       (1.0 - 2.0 * (xx + zz)) * sy, (2.0 * (yz + wx)) * sy,       0.0,
+        (2.0 * (xz + wy)) * sz,       (2.0 * (yz - wx)) * sz,       (1.0 - 2.0 * (xx + yy)) * sz, 0.0,
+        tx,                           ty,                           tz,                           1.0,
+    )
+
+
+def _node_local_matrix(node: Dict[str, Any]) -> Tuple[float, ...]:
+    if "matrix" in node:
+        m = node["matrix"]
+        if isinstance(m, list) and len(m) == 16:
+            return tuple(float(v) for v in m)
+        return (float("nan"),) * 16
+    t = node.get("translation", (0.0, 0.0, 0.0))
+    r = node.get("rotation", (0.0, 0.0, 0.0, 1.0))
+    s = node.get("scale", (1.0, 1.0, 1.0))
+    return _mat4_from_trs(t, r, s)
+
+
+def _is_identity_mat(m: Sequence[float]) -> bool:
+    return (
+        m[0] == 1.0 and m[1] == 0.0 and m[2] == 0.0 and m[3] == 0.0 and
+        m[4] == 0.0 and m[5] == 1.0 and m[6] == 0.0 and m[7] == 0.0 and
+        m[8] == 0.0 and m[9] == 0.0 and m[10] == 1.0 and m[11] == 0.0 and
+        m[12] == 0.0 and m[13] == 0.0 and m[14] == 0.0 and m[15] == 1.0
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2D Polygon Clipping (Sutherland-Hodgman) & Exact Coplanar Overlap
+# ---------------------------------------------------------------------------
+
+def _clip_polygon_edge(
+    poly: List[Tuple[float, float]],
+    ax: float, ay: float,
+    bx: float, by: float,
+) -> List[Tuple[float, float]]:
+    """Clip polygon against half-plane to the left of directed edge (a -> b)."""
+    if not poly:
+        return []
+    ex = bx - ax
+    ey = by - ay
+    out: List[Tuple[float, float]] = []
+    px, py = poly[-1]
+    prev_d = ex * (py - ay) - ey * (px - ax)
+    prev_in = prev_d >= 0.0
+    for qx, qy in poly:
+        curr_d = ex * (qy - ay) - ey * (qx - ax)
+        curr_in = curr_d >= 0.0
+        if curr_in:
+            if not prev_in:
+                denom = prev_d - curr_d
+                if denom != 0.0:
+                    t = prev_d / denom
+                    out.append((px + t * (qx - px), py + t * (qy - py)))
+            out.append((qx, qy))
+        elif prev_in:
+            denom = prev_d - curr_d
+            if denom != 0.0:
+                t = prev_d / denom
+                out.append((px + t * (qx - px), py + t * (qy - py)))
+        px, py = qx, qy
+        prev_d = curr_d
+        prev_in = curr_in
+    return out
+
+
+def _poly_area_2d(poly: Sequence[Tuple[float, float]]) -> float:
+    n = len(poly)
+    if n < 3:
+        return 0.0
+    s = 0.0
+    px, py = poly[-1]
+    for qx, qy in poly:
+        s += px * qy - qx * py
+        px, py = qx, qy
+    return 0.5 * abs(s)
+
+
+def _basis_from_normal(nx: float, ny: float, nz: float) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
+    """Build right-handed orthonormal tangent basis (u, v) for unit normal n."""
+    if abs(nx) < 0.9:
+        rx, ry, rz = 1.0, 0.0, 0.0
+    else:
+        rx, ry, rz = 0.0, 1.0, 0.0
+    # u = normalize(r x n)
+    ux = ry * nz - rz * ny
+    uy = rz * nx - rx * nz
+    uz = rx * ny - ry * nx
+    ulen = math.sqrt(ux * ux + uy * uy + uz * uz)
+    ux, uy, uz = ux / ulen, uy / ulen, uz / ulen
+    # v = n x u
+    vx = ny * uz - nz * uy
+    vy = nz * ux - nx * uz
+    vz = nx * uy - ny * ux
+    return (ux, uy, uz), (vx, vy, vz)
+
+
+def _triangles_zfight(
+    # Triangle 1 vertices
+    a0x: float, a0y: float, a0z: float,
+    a1x: float, a1y: float, a1z: float,
+    a2x: float, a2y: float, a2z: float,
+    # Triangle 1 unit normal
+    n1x: float, n1y: float, n1z: float,
+    # Triangle 2 vertices
+    b0x: float, b0y: float, b0z: float,
+    b1x: float, b1y: float, b1z: float,
+    b2x: float, b2y: float, b2z: float,
+    # Triangle 2 unit normal
+    n2x: float, n2y: float, n2z: float,
+    eps: float,
+    scale_hint: float,
+) -> bool:
+    # 1. Check normal alignment (handles both n and -n)
+    ndot = abs(n1x * n2x + n1y * n2y + n1z * n2z)
+    if ndot < COS_TILT_TOL:
+        return False
+
+    # 2. Compute safe scale-aware plane tolerance (origin-invariant & handles 1e200)
+    plane_tol = max(eps, 1e-12 * scale_hint)
+
+    # 3. Fast rejection: if all 3 vertices of T2 are on the same side of T1's plane
+    #    with distance > plane_tol, they cannot overlap within plane_tol.
+    #    Use a0 as origin for invariance at large offsets (x=500, 1e200).
+    d0 = n1x * (b0x - a0x) + n1y * (b0y - a0y) + n1z * (b0z - a0z)
+    d1 = n1x * (b1x - a0x) + n1y * (b1y - a0y) + n1z * (b1z - a0z)
+    d2 = n1x * (b2x - a0x) + n1y * (b2y - a0y) + n1z * (b2z - a0z)
+    if (d0 > plane_tol and d1 > plane_tol and d2 > plane_tol) or (
+        d0 < -plane_tol and d1 < -plane_tol and d2 < -plane_tol
+    ):
+        return False
+
+    # 4. Also check T1 vertices against T2's plane for symmetry (important for huge vs tiny).
+    e0 = n2x * (a0x - b0x) + n2y * (a0y - b0y) + n2z * (a0z - b0z)
+    e1 = n2x * (a1x - b0x) + n2y * (a1y - b0y) + n2z * (a1z - b0z)
+    e2 = n2x * (a2x - b0x) + n2y * (a2y - b0y) + n2z * (a2z - b0z)
+    if (e0 > plane_tol and e1 > plane_tol and e2 > plane_tol) or (
+        e0 < -plane_tol and e1 < -plane_tol and e2 < -plane_tol
+    ):
+        return False
+
+    # 5. Project both triangles to T1's tangent plane (u, v) centered at a0.
+    #    Scale down relative coordinates so 2D clipping never overflows at 1e200.
+    coord_scale = max(
+        abs(a1x - a0x), abs(a1y - a0y), abs(a1z - a0z),
+        abs(a2x - a0x), abs(a2y - a0y), abs(a2z - a0z),
+        abs(b0x - a0x), abs(b0y - a0y), abs(b0z - a0z),
+        abs(b1x - a0x), abs(b1y - a0y), abs(b1z - a0z),
+        abs(b2x - a0x), abs(b2y - a0y), abs(b2z - a0z),
+    )
+    if coord_scale == 0.0 or not _is_finite(coord_scale):
+        return False
+    inv_s = 1.0 / coord_scale
+
+    (ux, uy, uz), (vx, vy, vz) = _basis_from_normal(n1x, n1y, n1z)
+
+    def proj(px: float, py: float, pz: float) -> Tuple[float, float]:
+        rx = (px - a0x) * inv_s
+        ry = (py - a0y) * inv_s
+        rz = (pz - a0z) * inv_s
+        return (rx * ux + ry * uy + rz * uz, rx * vx + ry * vy + rz * vz)
+
+    t1 = [proj(a0x, a0y, a0z), proj(a1x, a1y, a1z), proj(a2x, a2y, a2z)]
+    t2 = [proj(b0x, b0y, b0z), proj(b1x, b1y, b1z), proj(b2x, b2y, b2z)]
+
+    # Ensure CCW winding for clipping
+    def ensure_ccw(tri: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+        (x0, y0), (x1, y1), (x2, y2) = tri
+        cross = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+        if cross < 0.0:
+            return [tri[0], tri[2], tri[1]]
+        return tri
+
+    t1 = ensure_ccw(t1)
+    t2 = ensure_ccw(t2)
+
+    poly = t2
+    for i in range(3):
+        p_a = t1[i]
+        p_b = t1[(i + 1) % 3]
+        poly = _clip_polygon_edge(poly, p_a[0], p_a[1], p_b[0], p_b[1])
+        if len(poly) < 3:
+            return False
+
+    area_norm = _poly_area_2d(poly)
+    # In normalized units (where max span is 1.0), reject touching/edge-share noise.
+    # For normal scales, also guard against tiny world overlap <= 1e-6.
+    if area_norm <= 1e-7:
+        return False
+    if coord_scale < 1e100:
+        world_area = area_norm * coord_scale * coord_scale
+        if world_area <= 1e-6:
+            return False
+
+    # 6. Check plane separation across the actual overlap polygon vertices
+    #    (reconstruct 3D point on T1's plane and measure distance to T2's plane).
+    #    For slightly tilted crossing triangles whose overlap-region separation <= eps,
+    #    accept; if separation exceeds plane_tol across the overlap region, reject.
+    max_sep = 0.0
+    for pu, pv in poly:
+        # World point on T1 plane: a0 + coord_scale * (pu * u + pv * v)
+        sx = pu * ux + pv * vx
+        sy = pu * uy + pv * vy
+        sz = pu * uz + pv * vz
+        px = a0x + sx * coord_scale
+        py = a0y + sy * coord_scale
+        pz = a0z + sz * coord_scale
+        sep = abs(n2x * (px - b0x) + n2y * (py - b0y) + n2z * (pz - b0z))
+        if sep > max_sep:
+            max_sep = sep
+
+    if max_sep > plane_tol:
+        return False
+
+    return True
+
+
+def _quad_overlap_area_2d(
+    q1: List[Tuple[float, float]],
+    q2: List[Tuple[float, float]],
+) -> float:
+    """Compute 2D intersection area of two convex CCW quads."""
+    poly = q2
+    n = len(q1)
+    for i in range(n):
+        pa = q1[i]
+        pb = q1[(i + 1) % n]
+        poly = _clip_polygon_edge(poly, pa[0], pa[1], pb[0], pb[1])
+        if len(poly) < 3:
+            return 0.0
+    return _poly_area_2d(poly)
+
+
+# ---------------------------------------------------------------------------
+# GLB Parser & Auditor
+# ---------------------------------------------------------------------------
+
+def _parse_glb(filepath: str) -> Tuple[Optional[Dict[str, Any]], bytes, Optional[str]]:
+    try:
+        with open(filepath, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        return None, b"", f"IO error reading GLB: {e}"
+
+    if len(data) < 12:
+        return None, b"", "Truncated GLB header (< 12 bytes)"
+
+    magic, version, length = struct.unpack_from("<4sII", data, 0)
+    if magic != GLB_MAGIC:
+        return None, b"", f"Invalid GLB magic: {magic!r}"
+    if version != 2:
+        return None, b"", f"Unsupported glTF version: {version}"
+    if length > len(data):
+        return None, b"", f"Truncated GLB file: header length {length} > actual {len(data)}"
+
+    offset = 12
+    gltf: Optional[Dict[str, Any]] = None
+    bin_chunk = b""
+
+    while offset < length:
+        if offset + 8 > length:
+            return None, b"", "Truncated GLB chunk header"
+        chunk_len, chunk_type = struct.unpack_from("<II", data, offset)
+        offset += 8
+        if offset + chunk_len > length:
+            return None, b"", "Truncated GLB chunk body"
+        chunk_data = data[offset:offset + chunk_len]
+        offset += chunk_len
+        if chunk_type == CHUNK_JSON:
+            try:
+                gltf = json.loads(chunk_data.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as e:
+                return None, b"", f"Invalid JSON chunk: {e}"
+        elif chunk_type == CHUNK_BIN:
+            bin_chunk = chunk_data
+
+    if gltf is None:
+        return None, b"", "Missing JSON chunk in GLB"
+    if not isinstance(gltf, dict):
+        return None, b"", "JSON chunk root is not an object"
+
+    return gltf, bin_chunk, None
+
+
+def _read_accessor_raw(
+    gltf: Dict[str, Any],
+    bin_chunk: bytes,
+    accessor_idx: int,
+    expected_type: Optional[str] = None,
+    allowed_comp_types: Optional[Sequence[int]] = None,
+) -> Tuple[Optional[Sequence[Any]], Optional[str]]:
+    accessors = gltf.get("accessors", [])
+    if not isinstance(accessors, list) or accessor_idx < 0 or accessor_idx >= len(accessors):
+        return None, f"Accessor index {accessor_idx} out of range"
+
+    acc = accessors[accessor_idx]
+    if not isinstance(acc, dict):
+        return None, f"Accessor {accessor_idx} is not an object"
+
+    comp_type = acc.get("componentType")
+    if comp_type not in COMP_FMT:
+        return None, f"Unsupported componentType {comp_type}"
+    if allowed_comp_types is not None and comp_type not in allowed_comp_types:
+        return None, f"Disallowed componentType {comp_type}"
+
+    acc_type = acc.get("type")
+    if acc_type not in TYPE_COUNT:
+        return None, f"Unsupported accessor type {acc_type}"
+    if expected_type is not None and acc_type != expected_type:
+        return None, f"Expected accessor type {expected_type}, got {acc_type}"
+
+    count = acc.get("count", 0)
+    if not isinstance(count, int) or count < 0:
+        return None, f"Invalid accessor count {count}"
+    if count == 0:
+        return [], None
+
+    bv_idx = acc.get("bufferView")
+    if bv_idx is None:
+        return None, f"Accessor {accessor_idx} missing bufferView"
+
+    buffer_views = gltf.get("bufferViews", [])
+    if not isinstance(buffer_views, list) or bv_idx < 0 or bv_idx >= len(buffer_views):
+        return None, f"bufferView index {bv_idx} out of range"
+
+    bv = buffer_views[bv_idx]
+    if not isinstance(bv, dict):
+        return None, f"bufferView {bv_idx} is not an object"
+
+    bv_offset = bv.get("byteOffset", 0)
+    bv_length = bv.get("byteLength", 0)
+    bv_stride = bv.get("byteStride")
+    acc_offset = acc.get("byteOffset", 0)
+
+    if bv_offset < 0 or bv_length < 0 or acc_offset < 0:
+        return None, "Negative bufferView/accessor offset or length"
+
+    fmt_char, comp_size = COMP_FMT[comp_type]
+    num_comps = TYPE_COUNT[acc_type]
+    elem_size = comp_size * num_comps
+
+    if bv_stride is None or bv_stride == 0:
+        stride = elem_size
+    else:
+        if bv_stride < elem_size:
+            return None, f"byteStride {bv_stride} < element size {elem_size}"
+        stride = bv_stride
+
+    start = bv_offset + acc_offset
+    end_needed = start + (count - 1) * stride + elem_size
+    bv_end = bv_offset + bv_length
+
+    if end_needed > bv_end or bv_end > len(bin_chunk) or end_needed > len(bin_chunk):
+        return None, (
+            f"Truncated buffer slice for accessor {accessor_idx}: "
+            f"need {end_needed}, bv_end={bv_end}, bin_len={len(bin_chunk)}"
+        )
+
+    if stride == elem_size:
+        total_vals = count * num_comps
+        return struct.unpack_from(f"<{total_vals}{fmt_char}", bin_chunk, start), None
+
+    # Strided read
+    out: List[Any] = []
+    elem_fmt = f"<{num_comps}{fmt_char}"
+    unpack_from = struct.unpack_from
+    extend = out.extend
+    pos = start
+    for _ in range(count):
+        extend(unpack_from(elem_fmt, bin_chunk, pos))
+        pos += stride
+    return out, None
+
+
+def _detect_node_cycles(nodes: Sequence[Dict[str, Any]]) -> List[str]:
+    """Detect any cycle in node.children across ALL nodes, even with no scenes."""
+    cycles: List[str] = []
+    n = len(nodes)
+    # 0 = unvisited, 1 = visiting, 2 = done
+    state = [0] * n
+    for start in range(n):
+        if state[start] != 0:
+            continue
+        stack: List[Tuple[int, int]] = [(start, 0)]
+        state[start] = 1
+        while stack:
+            u, ci = stack[-1]
+            node = nodes[u] if isinstance(nodes[u], dict) else {}
+            children = node.get("children", [])
+            if not isinstance(children, list):
+                children = []
+            if ci >= len(children):
+                state[u] = 2
+                stack.pop()
+                continue
+            stack[-1] = (u, ci + 1)
+            c = children[ci]
+            if not isinstance(c, int) or c < 0 or c >= n:
+                continue
+            if state[c] == 1:
+                cycles.append(f"Cycle detected in node.children: node {u} -> {c}")
+            elif state[c] == 0:
+                state[c] = 1
+                stack.append((c, 0))
+    return cycles
+
+
+def _compute_tri_geometry(
+    x0: float, y0: float, z0: float,
+    x1: float, y1: float, z1: float,
+    x2: float, y2: float, z2: float,
+) -> Tuple[int, float, float, float, float]:
+    """
+    Returns (status, nx, ny, nz, max_coord).
+    status: 0=ok, 1=nan_inf, 2=degenerate.
+    Safe against overflow at 1e200.
+    """
+    if not (
+        _is_finite(x0) and _is_finite(y0) and _is_finite(z0) and
+        _is_finite(x1) and _is_finite(y1) and _is_finite(z1) and
+        _is_finite(x2) and _is_finite(y2) and _is_finite(z2)
+    ):
+        return 1, 0.0, 0.0, 0.0, 0.0
+
+    e1x, e1y, e1z = x1 - x0, y1 - y0, z1 - z0
+    e2x, e2y, e2z = x2 - x0, y2 - y0, z2 - z0
+
+    s = max(abs(e1x), abs(e1y), abs(e1z), abs(e2x), abs(e2y), abs(e2z))
+    if not _is_finite(s):
+        return 1, 0.0, 0.0, 0.0, 0.0
+    if s == 0.0:
+        return 2, 0.0, 0.0, 0.0, 0.0
+
+    inv_s = 1.0 / s
+    u1x, u1y, u1z = e1x * inv_s, e1y * inv_s, e1z * inv_s
+    u2x, u2y, u2z = e2x * inv_s, e2y * inv_s, e2z * inv_s
+
+    nx = u1y * u2z - u1z * u2y
+    ny = u1z * u2x - u1x * u2z
+    nz = u1x * u2y - u1y * u2x
+
+    nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
+    if not _is_finite(nlen):
+        return 1, 0.0, 0.0, 0.0, 0.0
+    if nlen == 0.0:
+        return 2, 0.0, 0.0, 0.0, 0.0
+
+    # Area check: area = 0.5 * nlen * s * s
+    if s < 1e150:
+        area = 0.5 * nlen * s * s
+        if area <= DEGEN_AREA_TOL:
+            return 2, 0.0, 0.0, 0.0, 0.0
+
+    inv_n = 1.0 / nlen
+    max_coord = max(
+        abs(x0), abs(y0), abs(z0),
+        abs(x1), abs(y1), abs(z1),
+        abs(x2), abs(y2), abs(z2),
+    )
+    return 0, nx * inv_n, ny * inv_n, nz * inv_n, max_coord
+
+
+def _audit_scene_triangles(
+    vx: List[float],
+    vy: List[float],
+    vz: List[float],
+    nx_arr: List[float],
+    ny_arr: List[float],
+    nz_arr: List[float],
+    bminx: List[float],
+    bmaxx: List[float],
+    bminy: List[float],
+    bmaxy: List[float],
+    bminz: List[float],
+    bmaxz: List[float],
+    max_coords: List[float],
+    eps: float,
+    filepath: str,
+    scene_label: str,
+) -> List[Dict[str, Any]]:
+    """
+    Fast 3D spatial-grid + large-triangle broadphase followed by exact
+    coplanar overlap detection. Handles 250k+ mixed small/large triangles quickly
+    and avoids normal-bucket boundary misses completely.
+    """
+    n = len(nx_arr)
+    if n < 2:
+        return []
+
+    # Sample triangle extents to pick cell size & large-triangle threshold
+    sample_step = max(1, n // 256)
+    extents: List[float] = []
+    for i in range(0, n, sample_step):
+        dx = bmaxx[i] - bminx[i]
+        dy = bmaxy[i] - bminy[i]
+        dz = bmaxz[i] - bminz[i]
+        e = dx if dx >= dy else dy
+        if dz > e:
+            e = dz
+        if e > 0.0 and _is_finite(e):
+            extents.append(e)
+
+    if extents:
+        extents.sort()
+        med = extents[len(extents) // 2]
+    else:
+        med = 1.0
+
+    # Ensure cell_size is sensible and never tiny relative to eps
+    cell_size = max(med * 1.15, eps * 4.0)
+    if not _is_finite(cell_size) or cell_size <= 0.0:
+        cell_size = 1.0
+    inv_cell = 1.0 / cell_size
+    large_thresh = cell_size * 4.0
+
+    pad = eps
+    grid: Dict[int, List[int]] = {}
+    large_tris: List[int] = []
+    small_tris: List[int] = []
+
+    # Pack 3D cell coords into a single int key (faster than 3-tuple hashing)
+    floor = math.floor
+    SHIFT = 21  # supports coords in [-1M, +1M] cells per axis cleanly
+    MASK = (1 << SHIFT) - 1
+    OFF = 1 << (SHIFT - 1)
+
+    for i in range(n):
+        minx = bminx[i]
+        maxx = bmaxx[i]
+        miny = bminy[i]
+        maxy = bmaxy[i]
+        minz = bminz[i]
+        maxz = bmaxz[i]
+
+        dx = maxx - minx
+        dy = maxy - miny
+        dz = maxz - minz
+        e = dx if dx >= dy else dy
+        if dz > e:
+            e = dz
+
+        if e > large_thresh or max_coords[i] > 1e10:
+            large_tris.append(i)
+            continue
+
+        small_tris.append(i)
+        ix0 = floor((minx - pad) * inv_cell) + OFF
+        ix1 = floor((maxx + pad) * inv_cell) + OFF
+        iy0 = floor((miny - pad) * inv_cell) + OFF
+        iy1 = floor((maxy + pad) * inv_cell) + OFF
+        iz0 = floor((minz - pad) * inv_cell) + OFF
+        iz1 = floor((maxz + pad) * inv_cell) + OFF
+
+        # If a triangle happens to span too many cells (e.g. odd aspect), put in large_tris
+        if (ix1 - ix0 + 1) * (iy1 - iy0 + 1) * (iz1 - iz0 + 1) > 16:
+            small_tris.pop()
+            large_tris.append(i)
+            continue
+
+        for ix in range(ix0, ix1 + 1):
+            kx = (ix & MASK) << (SHIFT * 2)
+            for iy in range(iy0, iy1 + 1):
+                kxy = kx | ((iy & MASK) << SHIFT)
+                for iz in range(iz0, iz1 + 1):
+                    key = kxy | (iz & MASK)
+                    bucket = grid.get(key)
+                    if bucket is None:
+                        grid[key] = [i]
+                    else:
+                        bucket.append(i)
+
+    issues: List[Dict[str, Any]] = []
+    seen_pairs: set = set()
+    zfight_fn = _triangles_zfight
+
+    def check_pair(i: int, j: int) -> None:
+        if i > j:
+            i, j = j, i
+        # AABB overlap check (fast rejection)
+        if (
+            bmaxx[i] + pad < bminx[j] or bmaxx[j] + pad < bminx[i] or
+            bmaxy[i] + pad < bminy[j] or bmaxy[j] + pad < bminy[i] or
+            bmaxz[i] + pad < bminz[j] or bmaxz[j] + pad < bminz[i]
+        ):
+            return
+        # Normal dot fast rejection before dedup set / exact clip
+        nd = nx_arr[i] * nx_arr[j] + ny_arr[i] * ny_arr[j] + nz_arr[i] * nz_arr[j]
+        if nd < 0.0:
+            nd = -nd
+        if nd < COS_TILT_TOL:
+            return
+        pkey = (i << 20) | j
+        if pkey in seen_pairs:
+            return
+        seen_pairs.add(pkey)
+
+        bi = i * 3
+        bj = j * 3
+        sc = max_coords[i] if max_coords[i] >= max_coords[j] else max_coords[j]
+        if zfight_fn(
+            vx[bi], vy[bi], vz[bi],
+            vx[bi + 1], vy[bi + 1], vz[bi + 1],
+            vx[bi + 2], vy[bi + 2], vz[bi + 2],
+            nx_arr[i], ny_arr[i], nz_arr[i],
+            vx[bj], vy[bj], vz[bj],
+            vx[bj + 1], vy[bj + 1], vz[bj + 1],
+            vx[bj + 2], vy[bj + 2], vz[bj + 2],
+            nx_arr[j], ny_arr[j], nz_arr[j],
+            eps, sc,
+        ):
+            issues.append({
+                "type": "zfight",
+                "file": filepath,
+                "scene": scene_label,
+                "tri_a": i,
+                "tri_b": j,
+                "message": f"Coplanar overlapping triangles ({i}, {j}) in {scene_label}",
+            })
+
+    # 1. Small vs Small inside each spatial cell
+    for bucket in grid.values():
+        blen = len(bucket)
+        if blen < 2:
