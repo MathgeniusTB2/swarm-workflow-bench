@@ -548,3 +548,533 @@ def build_pedestal_and_buttresses(mats: dict[str, bpy.types.Material]) -> None:
         ang = i * math.pi / 4.0
         ca, sa = math.cos(ang), math.sin(ang)
         p0 = Vector((0.77 * ca, 0.77 * sa, 0.70))
+        p1 = Vector((0.61 * ca, 0.61 * sa, 1.56))
+        make_object(
+            f"Pedestal_Rib_{i}",
+            build_rect_bar(p0, p1, 0.048, 0.055),
+            mats["brass_bright"],
+            smooth=False,
+        )
+    # Flared smooth brass capital cup supporting the astrolabe
+    make_object(
+        "Pedestal_CapitalCollar",
+        build_cylinder_frustum(32, 0.64, 0.96, 1.562, 1.84),
+        mats["brass_satin"],
+        smooth=True,
+    )
+    make_object(
+        "Pedestal_CapitalLip",
+        build_beveled_ring(32, 0.70, 1.02, 1.842, 1.96, bevel=0.02),
+        mats["brass_bright"],
+        smooth=True,
+    )
+    # Subtle glowing pedestal energy collar ring
+    make_object(
+        "Pedestal_GlowBand",
+        build_beveled_ring(32, 0.80, 0.90, 1.72, 1.80, bevel=0.01),
+        mats["crystal_cyan"],
+        smooth=True,
+    )
+    # Central vertical brass stem rising directly into the bottom of Outer Meridian Ring (z=1.87)
+    make_object(
+        "Pedestal_CenterStem",
+        build_cylinder_frustum(20, 0.22, 0.16, 1.86, 2.02),
+        mats["brass_bright"],
+        smooth=True,
+    )
+
+    # 4 Continuous welded flying-buttress brass spines at diagonal azimuths (45, 135, 225, 315)
+    for idx, deg in enumerate((45.0, 135.0, 225.0, 315.0)):
+        ang = math.radians(deg)
+        d = Vector((math.cos(ang), math.sin(ang), 0.0))
+        p0 = d * 1.16 + Vector((0.0, 0.0, 0.20))
+        p1 = d * 2.05 + Vector((0.0, 0.0, 0.85))
+        p2 = d * 2.18 + Vector((0.0, 0.0, 2.15))
+        p3 = d * 1.50 + Vector((0.0, 0.0, 2.68))
+        # Continuous welded spline curving gracefully into the lower meridian cradle collar
+        make_object(
+            f"Buttress_Spine_{idx}",
+            build_continuous_loft_curve(p0, p1, p2, p3, steps=16, radii_xy=(0.078, 0.064), taper_end=0.78, profile_sides=10),
+            mats["brass_satin"],
+            smooth=True,
+        )
+        # Brass anchor shoe at dais pedestal base (z=0.012 clear of Pedestal_Lower z=0.005)
+        make_object(
+            f"Buttress_Shoe_{idx}",
+            build_cylinder_frustum(10, 0.15, 0.11, 0.012, 0.26),
+            mats["brass_bright"],
+            smooth=True,
+            location=(1.18 * math.cos(ang), 1.18 * math.sin(ang), 0.0),
+        )
+        # Secondary brace strut linking waist capital to mid-spine
+        s0 = d * 0.68 + Vector((0.0, 0.0, 1.56))
+        s1 = d * 1.88 + Vector((0.0, 0.0, 1.62))
+        make_object(
+            f"Buttress_Brace_{idx}",
+            build_rect_bar(s0, s1, 0.055, 0.07),
+            mats["brass_bright"],
+            smooth=False,
+        )
+
+    # Equatorial cradle collar connecting the 4 buttress tips cleanly to the outer meridian ring (at x=±1.57)
+    make_object(
+        "Cradle_Ring",
+        build_beveled_ring(36, 1.42, 1.60, 2.61, 2.75, bevel=0.018),
+        mats["brass_satin"],
+        smooth=True,
+    )
+    # 2 Brass collar/gusset brackets anchoring Cradle_Ring (z=2.61..2.75, r=1.42..1.60)
+    # cleanly to Astro_OuterMeridian (x=±1.47..±1.67, y=±0.072 at z=2.68) with zero coplanar overlap
+    for side_idx, sx in enumerate((-1.0, 1.0)):
+        make_object(
+            f"Cradle_GussetBracket_{side_idx}",
+            build_rect_bar(
+                Vector((sx * 1.56, 0.0, 2.57)),
+                Vector((sx * 1.56, 0.0, 2.79)),
+                0.21,
+                0.25,
+            ),
+            mats["brass_bright"],
+            smooth=False,
+        )
+        make_object(
+            f"Cradle_GussetPin_{side_idx}",
+            build_cylinder_frustum(10, 0.036, 0.036, -0.132, 0.132),
+            mats["brass_satin"],
+            smooth=True,
+            location=(sx * 1.57, 0.0, 2.68),
+            rotation=(math.pi / 2.0, 0.0, 0.0),
+        )
+
+
+def build_astrolabe_and_beacon(mats: dict[str, bpy.types.Material]) -> None:
+    center = Vector((0.0, 0.0, 3.85))
+
+    # 1. Outer Meridian Ring (vertical in XZ plane, zero parallax interference with Astro_Beam pad)
+    make_object(
+        "Astro_OuterMeridian",
+        build_beveled_ring(48, 1.88, 2.04, -0.072, 0.072, bevel=0.018),
+        mats["brass_satin"],
+        smooth=True,
+        location=tuple(center),
+        rotation=(math.pi / 2.0, 0.0, 0.0),
+    )
+    # 12 Brass degree bosses around outer meridian ring
+    for i in range(12):
+        ang = i * (2.0 * math.pi / 12.0)
+        bx = 2.04 * math.cos(ang)
+        bz = center.z + 2.04 * math.sin(ang)
+        if i in (3, 9):
+            continue  # top/bottom covered by finial socket and stem
+        make_object(
+            f"Astro_MeridianBoss_{i}",
+            build_cylinder_frustum(8, 0.055, 0.032, -0.035, 0.035),
+            mats["brass_bright"],
+            smooth=True,
+            location=(bx, 0.0, bz),
+            rotation=(0.0, math.pi / 2.0 - ang, 0.0),
+        )
+
+    # 2. Tilted Ecliptic Band (rotated around X axis only so X-axis pivot pins bolt cleanly with zero gap)
+    ecliptic_rot = (math.radians(32.0), 0.0, 0.0)
+    make_object(
+        "Astro_EclipticRing",
+        build_beveled_ring(42, 1.56, 1.69, -0.062, 0.062, bevel=0.015),
+        mats["brass_bright"],
+        smooth=True,
+        location=tuple(center),
+        rotation=ecliptic_rot,
+    )
+    # 2 Gimbal pivot pins connecting Outer Meridian (r=1.88..2.04) directly into Ecliptic Ring (r=1.56..1.69)
+    for sx in (-1.0, 1.0):
+        make_object(
+            f"Astro_PivotPin_{int(sx > 0)}",
+            build_cylinder_frustum(10, 0.055, 0.055, -0.17, 0.17),
+            mats["brass_bright"],
+            smooth=True,
+            location=(sx * 1.78, 0.0, center.z),
+            rotation=(0.0, math.pi / 2.0, 0.0),
+        )
+
+    # 3. Inner Equatorial Ring (braced directly into the crystal equatorial belt via 4 radial spokes)
+    inner_rot_euler = Euler((math.radians(-22.0), math.radians(-26.0), math.radians(12.0)), "XYZ")
+    inner_rot = tuple(inner_rot_euler)
+    make_object(
+        "Astro_InnerEquatorial",
+        build_beveled_ring(38, 1.24, 1.35, -0.052, 0.052, bevel=0.012),
+        mats["brass_satin"],
+        smooth=True,
+        location=tuple(center),
+        rotation=inner_rot,
+    )
+    # 4 Radial brass spoke arms inside Inner Equatorial Ring connecting directly to Crystal Equatorial Belt
+    rot_mat = inner_rot_euler.to_matrix()
+    for i in range(4):
+        ang = i * math.pi / 2.0 + math.pi / 4.0
+        local_dir = Vector((math.cos(ang), math.sin(ang), 0.0))
+        world_dir = rot_mat @ local_dir
+        p_outer = center + world_dir * 1.27
+        p_inner = center + world_dir * 0.56
+        make_object(
+            f"Astro_SpokeArm_{i}",
+            build_rect_bar(p_inner, p_outer, 0.052, 0.068, up_hint=(rot_mat @ Vector((0.0, 0.0, 1.0)))),
+            mats["brass_bright"],
+            smooth=False,
+        )
+
+    # 2 Trunnion pivot pins + bearing flanges along the exact intersection axis of
+    # Astro_EclipticRing (r_inner=1.56) and Astro_InnerEquatorial (r_outer=1.35)
+    ecliptic_mat = Euler(ecliptic_rot, "XYZ").to_matrix()
+    n_ecl = ecliptic_mat @ Vector((0.0, 0.0, 1.0))
+    n_inn = rot_mat @ Vector((0.0, 0.0, 1.0))
+    trunnion_axis = n_ecl.cross(n_inn).normalized()
+    trunnion_rot = tuple(trunnion_axis.to_track_quat("Z", "Y").to_euler())
+    for side_idx, s in enumerate((-1.0, 1.0)):
+        # Solid pivot pin spanning cleanly into both rings (r=1.31..1.61)
+        pin_center = center + trunnion_axis * (s * 1.46)
+        make_object(
+            f"Astro_TrunnionPin_{side_idx}",
+            build_cylinder_frustum(12, 0.044, 0.044, -0.15, 0.15),
+            mats["brass_bright"],
+            smooth=True,
+            location=tuple(pin_center),
+            rotation=trunnion_rot,
+        )
+        # Inner bearing flange seated against Astro_InnerEquatorial outer edge (r=1.34..1.39)
+        make_object(
+            f"Astro_TrunnionFlangeInner_{side_idx}",
+            build_cylinder_frustum(14, 0.072, 0.068, -0.024, 0.024),
+            mats["brass_satin"],
+            smooth=True,
+            location=tuple(center + trunnion_axis * (s * 1.365)),
+            rotation=trunnion_rot,
+        )
+        # Outer bearing flange seated against Astro_EclipticRing inner edge (r=1.52..1.57)
+        make_object(
+            f"Astro_TrunnionFlangeOuter_{side_idx}",
+            build_cylinder_frustum(14, 0.072, 0.068, -0.024, 0.024),
+            mats["brass_satin"],
+            smooth=True,
+            location=tuple(center + trunnion_axis * (s * 1.545)),
+            rotation=trunnion_rot,
+        )
+
+    # Crystal Core Equatorial Brass Belt (aligned with inner ring spokes so ZERO floating parts)
+    make_object(
+        "Core_BrassBelt",
+        build_beveled_ring(32, 0.48, 0.59, -0.075, 0.075, bevel=0.016),
+        mats["brass_bright"],
+        smooth=True,
+        location=tuple(center),
+        rotation=inner_rot,
+    )
+
+    # Central Sky-Portal Crystal Core (crisp faceted cyan-glowing bipyramid)
+    make_object(
+        "Core_Crystal",
+        build_crystal_bipyramid(8, 0.49, 0.96, waist_half=0.22, twist_rad=0.18),
+        mats["crystal_cyan"],
+        smooth=False,
+        location=tuple(center),
+    )
+    # Subtle warm gold inner equatorial halo ring around the crystal
+    make_object(
+        "Core_GoldHalo",
+        build_beveled_ring(32, 0.61, 0.66, -0.025, 0.025, bevel=0.008),
+        mats["gold_glow"],
+        smooth=True,
+        location=tuple(center),
+        rotation=inner_rot,
+    )
+    # 4 Thin radial brass struts anchoring Core_GoldHalo directly to Core_BrassBelt
+    # (placed at 0/90/180/270 deg, cleanly clear of the 45-deg spoke arms)
+    for i in range(4):
+        ang = i * math.pi / 2.0
+        local_dir = Vector((math.cos(ang), math.sin(ang), 0.0))
+        world_dir = rot_mat @ local_dir
+        p_in = center + world_dir * 0.56
+        p_out = center + world_dir * 0.635
+        make_object(
+            f"Core_HaloStrut_{i}",
+            build_rect_bar(p_in, p_out, 0.028, 0.028, up_hint=n_inn),
+            mats["brass_bright"],
+            smooth=False,
+        )
+
+    # Summit Beacon Finial rising directly from top of Outer Meridian Ring (z=5.82 to z=7.78)
+    make_object(
+        "Beacon_Socket",
+        build_cylinder_frustum(16, 0.24, 0.16, 5.76, 6.08),
+        mats["brass_satin"],
+        smooth=True,
+    )
+    make_object(
+        "Beacon_Collar",
+        build_beveled_ring(20, 0.11, 0.185, 6.082, 6.165, bevel=0.010),
+        mats["brass_bright"],
+        smooth=True,
+    )
+    make_object(
+        "Beacon_SpireShaft",
+        build_cylinder_frustum(12, 0.11, 0.04, 6.167, 7.12),
+        mats["brass_satin"],
+        smooth=True,
+    )
+    # Summit Sky-Portal Crystal Jewel
+    make_object(
+        "Beacon_Jewel",
+        build_crystal_bipyramid(8, 0.20, 0.36, waist_half=0.08, twist_rad=0.15),
+        mats["crystal_cyan"],
+        smooth=False,
+        location=(0.0, 0.0, 7.42),
+    )
+    # 4 slim brass crown prongs cradling the summit jewel
+    for i in range(4):
+        ang = i * math.pi / 2.0 + math.pi / 4.0
+        ca, sa = math.cos(ang), math.sin(ang)
+        make_object(
+            f"Beacon_Prong_{i}",
+            build_rect_bar(Vector((0.08 * ca, 0.08 * sa, 7.04)), Vector((0.23 * ca, 0.23 * sa, 7.36)), 0.028, 0.028),
+            mats["brass_bright"],
+            smooth=False,
+        )
+
+
+# ---------------------------------------------------------------------------
+# World, Lighting & Cameras
+# ---------------------------------------------------------------------------
+def setup_world_and_lighting(scene: bpy.types.Scene) -> None:
+    world = bpy.data.worlds.new("LandmarkStudioWorld")
+    scene.world = world
+    world.use_nodes = True
+    nt = world.node_tree
+    nt.nodes.clear()
+
+    out = nt.nodes.new("ShaderNodeOutputWorld")
+    mix = nt.nodes.new("ShaderNodeMixShader")
+    lp = nt.nodes.new("ShaderNodeLightPath")
+
+    # Camera background: Window.Y gradient (works cleanly in both PERSP and ORTHO!)
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].position = 0.0
+    ramp.color_ramp.elements[0].color = (0.015, 0.022, 0.044, 1.0)
+    ramp.color_ramp.elements[1].position = 1.0
+    ramp.color_ramp.elements[1].color = (0.052, 0.082, 0.145, 1.0)
+    bg_cam = nt.nodes.new("ShaderNodeBackground")
+    bg_cam.inputs["Strength"].default_value = 1.0
+
+    # Non-camera studio reflection background: rich warm-amber / cool-sapphire Generated.Z gradient
+    sep_env = nt.nodes.new("ShaderNodeSeparateXYZ")
+    ramp_env = nt.nodes.new("ShaderNodeValToRGB")
+    cr_env = ramp_env.color_ramp
+    cr_env.interpolation = "LINEAR"
+    cr_env.elements[0].position = 0.0
+    cr_env.elements[0].color = (0.08, 0.14, 0.26, 1.0)
+    cr_env.elements[1].position = 1.0
+    cr_env.elements[1].color = (0.24, 0.38, 0.62, 1.0)
+    stop_horizon = cr_env.elements.new(0.45)
+    stop_horizon.color = (0.58, 0.38, 0.18, 1.0)
+    stop_upper = cr_env.elements.new(0.72)
+    stop_upper.color = (1.0, 0.84, 0.56, 1.0)
+    bg_env = nt.nodes.new("ShaderNodeBackground")
+    bg_env.inputs["Strength"].default_value = 0.95
+
+    nt.links.new(tc.outputs["Window"], sep.inputs["Vector"])
+    nt.links.new(sep.outputs["Y"], ramp.inputs["Fac"])
+    nt.links.new(ramp.outputs["Color"], bg_cam.inputs["Color"])
+    nt.links.new(tc.outputs["Generated"], sep_env.inputs["Vector"])
+    nt.links.new(sep_env.outputs["Z"], ramp_env.inputs["Fac"])
+    nt.links.new(ramp_env.outputs["Color"], bg_env.inputs["Color"])
+    nt.links.new(lp.outputs["Is Camera Ray"], mix.inputs["Fac"])
+    nt.links.new(bg_env.outputs["Background"], mix.inputs[1])
+    nt.links.new(bg_cam.outputs["Background"], mix.inputs[2])
+    nt.links.new(mix.outputs["Shader"], out.inputs["Surface"])
+
+    def add_sun(name: str, rot_deg: tuple[float, float, float], color: tuple[float, float, float], energy: float, angle_deg: float) -> None:
+        ld = bpy.data.lights.new(name=name, type="SUN")
+        ld.color = color
+        ld.energy = energy
+        ld.angle = math.radians(angle_deg)
+        lo = bpy.data.objects.new(name=name, object_data=ld)
+        lo.rotation_euler = Euler(tuple(math.radians(a) for a in rot_deg), "XYZ")
+        bpy.context.collection.objects.link(lo)
+
+    def add_area(
+        name: str,
+        loc: tuple[float, float, float],
+        target: tuple[float, float, float],
+        size: float,
+        color: tuple[float, float, float],
+        energy: float,
+    ) -> None:
+        ld = bpy.data.lights.new(name=name, type="AREA")
+        ld.shape = "SQUARE"
+        ld.size = size
+        ld.color = color
+        ld.energy = energy
+        lo = bpy.data.objects.new(name=name, object_data=ld)
+        lo.location = Vector(loc)
+        direction = Vector(target) - Vector(loc)
+        lo.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+        bpy.context.collection.objects.link(lo)
+
+    # Balanced symmetric 3-light studio rig (1 SUN key + 2 broad symmetric AREA fills) — fast CPU render (<75s)
+    add_sun("KeySun", (46.0, 0.0, 22.0), (1.0, 0.94, 0.84), 2.8, 22.0)
+    add_area("FillArea_W", (-8.2, -2.5, 7.6), (0.0, 0.0, 1.8), 11.5, (0.86, 0.92, 1.0), 270.0)
+    add_area("FillArea_E", (8.2, -2.5, 7.6), (0.0, 0.0, 1.8), 11.5, (1.0, 0.92, 0.82), 270.0)
+
+
+def configure_cycles(scene: bpy.types.Scene) -> None:
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    scene.cycles.use_denoising = False
+    scene.cycles.use_adaptive_sampling = False
+    scene.cycles.samples = 72
+    scene.cycles.max_bounces = 1
+    scene.cycles.diffuse_bounces = 1
+    scene.cycles.glossy_bounces = 0
+    scene.cycles.transmission_bounces = 0
+    scene.cycles.volume_bounces = 0
+    scene.cycles.transparent_max_bounces = 0
+    scene.cycles.caustics_reflective = False
+    scene.cycles.caustics_refractive = False
+    scene.cycles.sample_clamp_direct = 6.0
+    scene.cycles.sample_clamp_indirect = 1.5
+    scene.render.use_persistent_data = True
+    scene.render.resolution_x = 512
+    scene.render.resolution_y = 512
+    scene.render.resolution_percentage = 100
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGB"
+    scene.view_settings.view_transform = "Filmic"
+    scene.view_settings.look = "Medium High Contrast"
+    scene.view_settings.exposure = 0.08
+
+
+def make_camera(
+    name: str,
+    loc: tuple[float, float, float],
+    target: tuple[float, float, float],
+    cam_type: str = "PERSP",
+    lens: float = 36.0,
+    ortho_scale: float = 11.0,
+    up_axis: str = "Y",
+) -> bpy.types.Object:
+    cd = bpy.data.cameras.new(name)
+    cd.type = cam_type
+    if cam_type == "PERSP":
+        cd.lens = lens
+    else:
+        cd.ortho_scale = ortho_scale
+    cd.clip_start = 0.1
+    cd.clip_end = 100.0
+    co = bpy.data.objects.new(name, cd)
+    co.location = Vector(loc)
+    direction = Vector(target) - Vector(loc)
+    co.rotation_euler = direction.to_track_quat("-Z", up_axis).to_euler()
+    bpy.context.collection.objects.link(co)
+    return co
+
+
+def render_views(scene: bpy.types.Scene, render_dir: Path) -> None:
+    render_dir.mkdir(parents=True, exist_ok=True)
+    cameras = [
+        ("hero_3q.png", make_camera("Cam_Hero", (3.4, -13.0, 5.9), (0.0, 0.2, 3.0), "PERSP", lens=36.0)),
+        ("top_down.png", make_camera("Cam_Top", (0.0, 0.0, 15.0), (0.0, 0.0, 0.0), "ORTHO", ortho_scale=11.4, up_axis="Y")),
+        # True level horizontal orthographic side profile
+        ("side_elev.png", make_camera("Cam_Side", (13.5, 0.0, 3.45), (0.0, 0.0, 3.45), "ORTHO", ortho_scale=10.6, up_axis="Y")),
+        ("button_closeup.png", make_camera("Cam_Buttons", (0.0, -8.15, 2.05), (0.0, -1.65, 0.92), "PERSP", lens=29.0)),
+    ]
+    for filename, cam in cameras:
+        scene.camera = cam
+        scene.render.filepath = str(render_dir / filename)
+        bpy.ops.render.render(write_still=True)
+
+
+def export_glb(out_glb: Path) -> None:
+    out_glb.parent.mkdir(parents=True, exist_ok=True)
+    bpy.ops.object.select_all(action="DESELECT")
+    for obj in bpy.context.collection.objects:
+        if obj.type == "MESH":
+            obj.select_set(True)
+    bpy.ops.export_scene.gltf(
+        filepath=str(out_glb),
+        export_format="GLB",
+        use_selection=True,
+        export_yup=True,
+        export_apply=True,
+        export_materials="EXPORT",
+    )
+
+
+def main() -> None:
+    args = parse_args()
+    clear_scene()
+    scene = bpy.context.scene
+
+    mats = {
+        "basalt_dark": make_pbr_mat("Mat_BasaltDark", (0.048, 0.056, 0.074, 1.0), metallic=0.0, roughness=0.78),
+        "stone_trim": make_pbr_mat("Mat_StoneTrim", (0.088, 0.102, 0.132, 1.0), metallic=0.0, roughness=0.64),
+        "brass_satin": make_pbr_mat("Mat_BrassSatin", (0.87, 0.63, 0.22, 1.0), metallic=0.92, roughness=0.24),
+        "brass_bright": make_pbr_mat("Mat_BrassBright", (0.96, 0.74, 0.30, 1.0), metallic=0.96, roughness=0.18),
+        "bronze_dark": make_pbr_mat("Mat_BronzeDark", (0.14, 0.085, 0.038, 1.0), metallic=0.86, roughness=0.34),
+        "crystal_cyan": make_crystal_mat(
+            "Mat_CrystalCyan",
+            base_color=(0.02, 0.58, 1.0, 1.0),
+            emission_color=(0.04, 0.72, 1.0, 1.0),
+            emission_strength=0.92,
+            metallic=0.16,
+            roughness=0.12,
+            clearcoat=1.0,
+        ),
+        "gold_glow": make_pbr_mat(
+            "Mat_GoldGlow",
+            (0.98, 0.56, 0.06, 1.0),
+            metallic=0.1,
+            roughness=0.2,
+            emission_color=(1.0, 0.58, 0.08, 1.0),
+            emission_strength=2.3,
+        ),
+        "pad_cyan": make_pbr_mat(
+            "Mat_PadCyan",
+            (0.01, 0.58, 1.0, 1.0),
+            metallic=0.0,
+            roughness=0.24,
+            emission_color=(0.01, 0.64, 1.0, 1.0),
+            emission_strength=1.9,
+        ),
+        "pad_gold": make_pbr_mat(
+            "Mat_PadGold",
+            (0.88, 0.28, 0.008, 1.0),
+            metallic=0.0,
+            roughness=0.24,
+            emission_color=(0.98, 0.32, 0.012, 1.0),
+            emission_strength=1.55,
+        ),
+        "pad_emerald": make_pbr_mat(
+            "Mat_PadEmerald",
+            (0.01, 0.72, 0.16, 1.0),
+            metallic=0.0,
+            roughness=0.24,
+            emission_color=(0.01, 0.76, 0.18, 1.0),
+            emission_strength=1.9,
+        ),
+    }
+
+    build_dais_and_inlays(mats)
+    build_button_pads(mats)
+    build_rear_lantern_piers(mats)
+    build_pedestal_and_buttresses(mats)
+    build_astrolabe_and_beacon(mats)
+
+    setup_world_and_lighting(scene)
+    configure_cycles(scene)
+
+    export_glb(args.out_glb)
+    render_views(scene, args.render_dir)
+
+
+if __name__ == "__main__":
+    main()
