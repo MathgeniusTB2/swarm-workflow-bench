@@ -2397,3 +2397,228 @@ def _block_faces(
     m0, m1, m2, m3, m4, m5, m6, m7, m8 = m
 
     def xform(x: float, y: float, z: float) -> tuple[float, float, float]:
+        return (m0*x + m1*y + m2*z + px, m3*x + m4*y + m5*z + py, m6*x + m7*y + m8*z + pz)
+
+    def xform_n(x: float, y: float, z: float) -> tuple[float, float, float]:
+        return (m0*x + m1*y + m2*z, m3*x + m4*y + m5*z, m6*x + m7*y + m8*z)
+
+    return [
+        (xform_n(1, 0, 0),  [xform(hx, -hy, -hz), xform(hx, hy, -hz), xform(hx, hy, hz), xform(hx, -hy, hz)]),
+        (xform_n(-1, 0, 0), [xform(-hx, -hy, hz), xform(-hx, hy, hz), xform(-hx, hy, -hz), xform(-hx, -hy, -hz)]),
+        (xform_n(0, 1, 0),  [xform(-hx, hy, -hz), xform(-hx, hy, hz), xform(hx, hy, hz), xform(hx, hy, -hz)]),
+        (xform_n(0, -1, 0), [xform(-hx, -hy, hz), xform(-hx, -hy, -hz), xform(hx, -hy, -hz), xform(hx, -hy, hz)]),
+        (xform_n(0, 0, 1),  [xform(-hx, -hy, hz), xform(hx, -hy, hz), xform(hx, hy, hz), xform(-hx, hy, hz)]),
+        (xform_n(0, 0, -1), [xform(hx, -hy, -hz), xform(-hx, -hy, -hz), xform(-hx, hy, -hz), xform(hx, hy, -hz)]),
+    ]
+
+
+def _extract_vec3(val: Any) -> tuple[float, float, float] | None:
+    if isinstance(val, _LuaTable):
+        v = [val.get(1), val.get(2), val.get(3)]
+    elif isinstance(val, (list, tuple)) and len(val) >= 3:
+        v = [val[0], val[1], val[2]]
+    else:
+        return None
+    try:
+        return (float(v[0]), float(v[1]), float(v[2]))
+    except Exception:
+        return None
+
+
+def _extract_presets(val: Any) -> list[tuple[str, Any]]:
+    """Support array-keyed lists, dict-keyed preset maps, and single preset tables."""
+    if not isinstance(val, _LuaTable):
+        return []
+    # Single preset directly
+    if val.get("parts") is not None:
+        return [(str(val.get("id") or "preset"), val)]
+    out: list[tuple[str, Any]] = []
+    for k, v in val.items_in_order():
+        if isinstance(v, _LuaTable) and v.get("parts") is not None:
+            pid = str(v.get("id") or k)
+            out.append((pid, v))
+    return out
+
+
+def audit_luau_file(path: Path, eps: float) -> dict[str, Any]:
+    report: dict[str, Any] = {
+        "file": str(path),
+        "presets": 0,
+        "parts": 0,
+        "zfight_faces": 0,
+        "oob_parts": [],
+        "nonpositive_size_parts": [],
+        "nonfinite_parts": [],
+        "parse_errors": [],
+    }
+    try:
+        src = path.read_text(encoding="utf-8")
+    except Exception as exc:
+        report["parse_errors"].append(f"Failed to read file: {exc}")
+        return report
+
+    vm = _LuauVM()
+    try:
+        result = vm.run(src)
+    except Exception as exc:
+        report["parse_errors"].append(str(exc))
+        return report
+
+    presets = _extract_presets(result)
+    report["presets"] = len(presets)
+
+    for pid, preset in presets:
+        parts_tbl = preset.get("parts")
+        if not isinstance(parts_tbl, _LuaTable):
+            continue
+        block_tris: list[tuple[int, int, tuple[Any, ...]]] = []  # (part_idx, axis, tri_rec)
+
+        for p_idx, (_, part) in enumerate(parts_tbl.items_in_order()):
+            if not isinstance(part, _LuaTable):
+                continue
+            report["parts"] += 1
+            pos = _extract_vec3(part.get("p") if part.get("p") is not None else part.get("pos"))
+            sz = _extract_vec3(part.get("sz") if part.get("sz") is not None else part.get("size"))
+            rot_raw = part.get("r") if part.get("r") is not None else part.get("rot")
+            rot = _extract_vec3(rot_raw) if rot_raw is not None else (0.0, 0.0, 0.0)
+            shape = part.get("s") if part.get("s") is not None else part.get("shape")
+            shape_str = "Block" if shape is None else str(shape)
+
+            if pos is None or sz is None or rot is None:
+                report["parse_errors"].append(f"{pid}.part[{p_idx}]: missing or invalid p/sz/r vector")
+                continue
+
+            has_nonfinite = not (
+                all(_isfinite(x) for x in pos)
+                and all(_isfinite(x) for x in sz)
+                and all(_isfinite(x) for x in rot)
+            )
+            if has_nonfinite:
+                report["nonfinite_parts"].append({"preset": pid, "part": p_idx, "p": pos, "sz": sz, "r": rot})
+
+            px, py, pz = pos
+            sx, sy, szz = sz
+            # Independent OOB check (never skipped when size is non-positive).
+            if _isfinite(px) and _isfinite(py) and _isfinite(pz):
+                if abs(px) > OOB_X or abs(pz) > OOB_Z or py < OOB_Y_MIN or py > OOB_Y_MAX:
+                    report["oob_parts"].append({"preset": pid, "part": p_idx, "p": pos})
+
+            # Independent non-positive size check.
+            if _isfinite(sx) and _isfinite(sy) and _isfinite(szz):
+                if sx <= 0.0 or sy <= 0.0 or szz <= 0.0:
+                    report["nonpositive_size_parts"].append({"preset": pid, "part": p_idx, "sz": sz})
+
+            if has_nonfinite or sx <= 0.0 or sy <= 0.0 or szz <= 0.0:
+                continue
+            if shape_str != "Block":
+                continue
+
+            for _, quad in _block_faces(pos, sz, rot):
+                for tri in ((quad[0], quad[1], quad[2]), (quad[0], quad[2], quad[3])):
+                    built = _build_tri_record(tri[0], tri[1], tri[2])
+                    if built is not None:
+                        block_tris.append((p_idx, built[0], built[1]))
+
+        # Check coplanar overlapping faces between DIFFERENT parts.
+        tlen = len(block_tris)
+        for i in range(tlen):
+            pi, axi, ri = block_tris[i]
+            for j in range(i + 1, tlen):
+                pj, axj, rj = block_tris[j]
+                if pi == pj or axi != axj:
+                    continue
+                if _tris_zfight(ri, rj, axi, eps, min_overlap_area=BLOCK_OVERLAP_AREA_EPS):
+                    report["zfight_faces"] += 1
+
+    return report
+
+
+# ---------------------------------------------------------------------------
+# CLI Entry Point
+# ---------------------------------------------------------------------------
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Standalone GLB 2.0 & Luau 3D Z-fighting auditor")
+    ap.add_argument("--glb-dir", type=Path, default=None, help="Directory containing .glb files")
+    ap.add_argument("--blocks-dir", type=Path, default=None, help="Directory containing .luau block packs")
+    ap.add_argument("--eps", type=float, default=1e-3, help="Coplanarity epsilon (default 1e-3)")
+    ap.add_argument("--json", action="store_true", help="Emit JSON output on stdout")
+    ap.add_argument("--strict", action="store_true", help="Exit 1 on any defect or error")
+    ap.add_argument("--skip-glb", action="store_true", help="Skip GLB audit")
+    ap.add_argument("--skip-blocks", action="store_true", help="Skip Luau block audit")
+    args = ap.parse_args(argv)
+
+    summary: dict[str, Any] = {
+        "eps": args.eps,
+        "glb": {"files": [], "zfight_pairs": 0, "degenerate_triangles": 0, "nonfinite_vertices": 0, "errors": 0},
+        "blocks": {
+            "files": [],
+            "zfight_faces": 0,
+            "oob_parts": 0,
+            "nonpositive_size_parts": 0,
+            "nonfinite_parts": 0,
+            "errors": 0,
+        },
+        "missing_dirs": [],
+        "has_defects": False,
+    }
+
+    if not args.skip_glb and args.glb_dir is not None:
+        if not args.glb_dir.is_dir():
+            summary["missing_dirs"].append(str(args.glb_dir))
+            summary["glb"]["errors"] += 1
+        else:
+            for p in sorted(args.glb_dir.rglob("*.glb")):
+                rep = audit_glb_file(p, args.eps)
+                summary["glb"]["files"].append(rep)
+                summary["glb"]["zfight_pairs"] += rep["zfight_pairs"]
+                summary["glb"]["degenerate_triangles"] += rep["degenerate_triangles"]
+                summary["glb"]["nonfinite_vertices"] += rep["nonfinite_vertices"]
+                summary["glb"]["errors"] += len(rep["parse_errors"]) + len(rep["cycle_errors"]) + len(rep["transform_errors"])
+
+    if not args.skip_blocks and args.blocks_dir is not None:
+        if not args.blocks_dir.is_dir():
+            summary["missing_dirs"].append(str(args.blocks_dir))
+            summary["blocks"]["errors"] += 1
+        else:
+            for p in sorted(args.blocks_dir.rglob("*.luau")):
+                rep = audit_luau_file(p, args.eps)
+                summary["blocks"]["files"].append(rep)
+                summary["blocks"]["zfight_faces"] += rep["zfight_faces"]
+                summary["blocks"]["oob_parts"] += len(rep["oob_parts"])
+                summary["blocks"]["nonpositive_size_parts"] += len(rep["nonpositive_size_parts"])
+                summary["blocks"]["nonfinite_parts"] += len(rep["nonfinite_parts"])
+                summary["blocks"]["errors"] += len(rep["parse_errors"])
+
+    has_defects = bool(
+        summary["missing_dirs"]
+        or summary["glb"]["zfight_pairs"]
+        or summary["glb"]["degenerate_triangles"]
+        or summary["glb"]["nonfinite_vertices"]
+        or summary["glb"]["errors"]
+        or summary["blocks"]["zfight_faces"]
+        or summary["blocks"]["oob_parts"]
+        or summary["blocks"]["nonpositive_size_parts"]
+        or summary["blocks"]["nonfinite_parts"]
+        or summary["blocks"]["errors"]
+    )
+    summary["has_defects"] = has_defects
+
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(
+            f"[zfight_audit] defects={has_defects} "
+            f"glb(zfight={summary['glb']['zfight_pairs']}, deg={summary['glb']['degenerate_triangles']}, "
+            f"nonfinite={summary['glb']['nonfinite_vertices']}, err={summary['glb']['errors']}) "
+            f"blocks(zfight={summary['blocks']['zfight_faces']}, oob={summary['blocks']['oob_parts']}, "
+            f"nonpos_size={summary['blocks']['nonpositive_size_parts']}, nonfinite={summary['blocks']['nonfinite_parts']}, "
+            f"err={summary['blocks']['errors']})"
+        )
+
+    if args.strict and has_defects:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
