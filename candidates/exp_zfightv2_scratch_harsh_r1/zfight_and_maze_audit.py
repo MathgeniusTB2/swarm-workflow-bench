@@ -2397,3 +2397,603 @@ class _LuauParser:
             return self.parse_table()
         if k == "OP" and v == "...":
             self.advance()
+            return ("vararg",)
+        if k == "ID":
+            self.advance()
+            return ("var", v)
+        raise _LuauError(f"Unexpected token in expression: ({k}, {v})")
+
+    def parse_table(self) -> Any:
+        self.expect("OP", "{")
+        entries: List[Tuple[Optional[Any], Any]] = []
+        while not self.match("OP", "}"):
+            if self.match("OP", "["):
+                key = self.parse_expr()
+                self.expect("OP", "]")
+                self.expect("OP", "=")
+                val = self.parse_expr()
+                entries.append((key, val))
+            elif self.peek()[0] == "ID" and self.peek(1) == ("OP", "="):
+                key_name = self.advance()[1]
+                self.advance()  # =
+                val = self.parse_expr()
+                entries.append((("lit", key_name), val))
+            else:
+                val = self.parse_expr()
+                entries.append((None, val))
+            if not (self.match("OP", ",") or self.match("OP", ";")):
+                self.expect("OP", "}")
+                break
+        return ("table", entries)
+
+
+# ---------------------------------------------------------------------------
+# Luau Evaluator
+# ---------------------------------------------------------------------------
+
+def _to_num(v: Any) -> float:
+    v = _first_val(v)
+    if isinstance(v, bool):
+        raise _LuauError("Attempt to perform arithmetic on boolean")
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        try:
+            return float(v)
+        except ValueError:
+            pass
+    raise _LuauError(f"Cannot convert {type(v).__name__} to number")
+
+
+def _lua_tostring(v: Any) -> str:
+    v = _first_val(v)
+    if v is None:
+        return "nil"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, float):
+        if math.isfinite(v) and v == math.trunc(v) and abs(v) < 1e15:
+            return str(int(v))
+        return str(v)
+    return str(v)
+
+
+def _lua_eq(a: Any, b: Any) -> bool:
+    a = _first_val(a)
+    b = _first_val(b)
+    if a is None or b is None:
+        return a is b
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    return type(a) is type(b) and a == b
+
+
+def _lua_lt(a: Any, b: Any) -> bool:
+    a = _first_val(a)
+    b = _first_val(b)
+    if isinstance(a, (int, float)) and not isinstance(a, bool) and isinstance(b, (int, float)) and not isinstance(b, bool):
+        return a < b
+    if isinstance(a, str) and isinstance(b, str):
+        return a < b
+    raise _LuauError("Attempt to compare incompatible types")
+
+
+def _safe_pow(a: float, b: float) -> float:
+    try:
+        res = a ** b
+        if isinstance(res, complex):
+            return float("nan")
+        return float(res)
+    except OverflowError:
+        return float("inf") if a >= 0 or (b == int(b) and int(b) % 2 == 0) else float("-inf")
+    except ZeroDivisionError:
+        return float("inf")
+    except ValueError:
+        return float("nan")
+
+
+def _safe_div(a: float, b: float) -> float:
+    if b == 0.0:
+        if a == 0.0 or math.isnan(a):
+            return float("nan")
+        return math.copysign(float("inf"), a)
+    try:
+        return a / b
+    except OverflowError:
+        return math.copysign(float("inf"), a * b)
+
+
+def _safe_idiv(a: float, b: float) -> float:
+    if b == 0.0:
+        return float("nan")
+    try:
+        return float(math.floor(a / b))
+    except (OverflowError, ValueError):
+        return float("nan")
+
+
+def _safe_mod(a: float, b: float) -> float:
+    if b == 0.0 or math.isnan(a) or math.isnan(b):
+        return float("nan")
+    try:
+        return a - math.floor(a / b) * b
+    except (OverflowError, ValueError):
+        return float("nan")
+
+
+class _LuauVM:
+    def __init__(self) -> None:
+        self.steps = 0
+        self.globals = self._build_globals()
+
+    def _tick(self) -> None:
+        self.steps += 1
+        if self.steps > MAX_LUAU_STEPS:
+            raise _LuauError("Luau execution step limit exceeded")
+
+    def _build_globals(self) -> _LuaEnv:
+        env = _LuaEnv()
+
+        # math library with safe wrappers
+        mt = _LuaTable()
+        mt.set("pi", math.pi)
+        mt.set("huge", float("inf"))
+        mt.set("maxinteger", (1 << 63) - 1)
+        mt.set("mininteger", -(1 << 63))
+        mt.set("abs", lambda args: abs(_to_num(args[0])) if args else 0.0)
+        mt.set("floor", lambda args: math.floor(_to_num(args[0])) if math.isfinite(_to_num(args[0])) else _to_num(args[0]))
+        mt.set("ceil", lambda args: math.ceil(_to_num(args[0])) if math.isfinite(_to_num(args[0])) else _to_num(args[0]))
+
+        def _m_sqrt(args: List[Any]) -> float:
+            x = _to_num(args[0])
+            if x < 0.0:
+                return float("nan")
+            return math.sqrt(x)
+
+        def _m_log(args: List[Any]) -> float:
+            x = _to_num(args[0])
+            if x < 0.0 or math.isnan(x):
+                return float("nan")
+            if x == 0.0:
+                return float("-inf")
+            if len(args) >= 2 and args[1] is not None:
+                b = _to_num(args[1])
+                if b <= 0.0 or b == 1.0 or not math.isfinite(b):
+                    return float("nan")
+                try:
+                    return math.log(x, b)
+                except (ValueError, ZeroDivisionError, OverflowError):
+                    return float("nan")
+            try:
+                return math.log(x)
+            except (ValueError, OverflowError):
+                return float("nan")
+
+        def _m_log10(args: List[Any]) -> float:
+            x = _to_num(args[0])
+            if x < 0.0 or math.isnan(x):
+                return float("nan")
+            if x == 0.0:
+                return float("-inf")
+            try:
+                return math.log10(x)
+            except (ValueError, OverflowError):
+                return float("nan")
+
+        def _m_exp(args: List[Any]) -> float:
+            x = _to_num(args[0])
+            try:
+                return math.exp(x)
+            except OverflowError:
+                return float("inf") if x > 0 else 0.0
+
+        def _m_ldexp(args: List[Any]) -> float:
+            x = _to_num(args[0])
+            e = _to_num(args[1])
+            if not math.isfinite(x) or not math.isfinite(e):
+                return float("nan") if math.isnan(x) or math.isnan(e) else (float("inf") if e > 0 and x != 0 else 0.0)
+            try:
+                ei = int(e)
+                return math.ldexp(x, ei)
+            except OverflowError:
+                return math.copysign(float("inf"), x)
+            except (ValueError, TypeError):
+                return float("nan")
+
+        def _m_frexp(args: List[Any]) -> _Multi:
+            x = _to_num(args[0])
+            if not math.isfinite(x):
+                return _Multi([x, 0.0])
+            m, e = math.frexp(x)
+            return _Multi([m, float(e)])
+
+        def _m_modf(args: List[Any]) -> _Multi:
+            x = _to_num(args[0])
+            if not math.isfinite(x):
+                return _Multi([x, float("nan") if math.isnan(x) else 0.0])
+            f, i = math.modf(x)
+            return _Multi([i, f])
+
+        def _m_fmod(args: List[Any]) -> float:
+            a = _to_num(args[0])
+            b = _to_num(args[1])
+            if b == 0.0 or not math.isfinite(a) or not math.isfinite(b):
+                return float("nan")
+            return math.fmod(a, b)
+
+        def _m_sin(args: List[Any]) -> float:
+            x = _to_num(args[0])
+            return math.sin(x) if math.isfinite(x) else float("nan")
+
+        def _m_cos(args: List[Any]) -> float:
+            x = _to_num(args[0])
+            return math.cos(x) if math.isfinite(x) else float("nan")
+
+        def _m_tan(args: List[Any]) -> float:
+            x = _to_num(args[0])
+            return math.tan(x) if math.isfinite(x) else float("nan")
+
+        def _m_asin(args: List[Any]) -> float:
+            x = _to_num(args[0])
+            return math.asin(x) if -1.0 <= x <= 1.0 else float("nan")
+
+        def _m_acos(args: List[Any]) -> float:
+            x = _to_num(args[0])
+            return math.acos(x) if -1.0 <= x <= 1.0 else float("nan")
+
+        def _m_atan(args: List[Any]) -> float:
+            y = _to_num(args[0])
+            if len(args) >= 2 and args[1] is not None:
+                return math.atan2(y, _to_num(args[1]))
+            return math.atan(y)
+
+        def _m_clamp(args: List[Any]) -> float:
+            x, lo, hi = _to_num(args[0]), _to_num(args[1]), _to_num(args[2])
+            if x < lo:
+                return lo
+            if x > hi:
+                return hi
+            return x
+
+        mt.set("sqrt", _m_sqrt)
+        mt.set("log", _m_log)
+        mt.set("log10", _m_log10)
+        mt.set("exp", _m_exp)
+        mt.set("ldexp", _m_ldexp)
+        mt.set("frexp", _m_frexp)
+        mt.set("modf", _m_modf)
+        mt.set("fmod", _m_fmod)
+        mt.set("sin", _m_sin)
+        mt.set("cos", _m_cos)
+        mt.set("tan", _m_tan)
+        mt.set("asin", _m_asin)
+        mt.set("acos", _m_acos)
+        mt.set("atan", _m_atan)
+        mt.set("atan2", lambda args: math.atan2(_to_num(args[0]), _to_num(args[1])))
+        mt.set("deg", lambda args: math.degrees(_to_num(args[0])))
+        mt.set("rad", lambda args: math.radians(_to_num(args[0])))
+        mt.set("pow", lambda args: _safe_pow(_to_num(args[0]), _to_num(args[1])))
+        mt.set("min", lambda args: min(_to_num(a) for a in args) if args else float("inf"))
+        mt.set("max", lambda args: max(_to_num(a) for a in args) if args else float("-inf"))
+        mt.set("clamp", _m_clamp)
+        mt.set("sign", lambda args: 0.0 if _to_num(args[0]) == 0.0 else (1.0 if _to_num(args[0]) > 0.0 else -1.0))
+        mt.set("round", lambda args: float(math.floor(_to_num(args[0]) + 0.5)) if math.isfinite(_to_num(args[0])) else _to_num(args[0]))
+        mt.set("noise", lambda args: 0.0)
+        mt.set("random", lambda args: 0.5)
+        env.define("math", mt)
+
+        # string library
+        st = _LuaTable()
+        st.set("len", lambda args: float(len(str(args[0]))))
+        st.set("lower", lambda args: str(args[0]).lower())
+        st.set("upper", lambda args: str(args[0]).upper())
+        st.set("rep", lambda args: str(args[0]) * int(_to_num(args[1])))
+        st.set("reverse", lambda args: str(args[0])[::-1])
+
+        def _s_sub(args: List[Any]) -> str:
+            s = str(args[0])
+            n = len(s)
+            i = int(_to_num(args[1]))
+            j = int(_to_num(args[2])) if len(args) >= 3 and args[2] is not None else n
+            if i < 0:
+                i = n + 1 + i
+            if j < 0:
+                j = n + 1 + j
+            if i < 1:
+                i = 1
+            if j > n:
+                j = n
+            if i > j:
+                return ""
+            return s[i - 1:j]
+
+        def _s_find(args: List[Any]) -> Any:
+            s = str(args[0])
+            pat = str(args[1])
+            init = int(_to_num(args[2])) if len(args) >= 3 and args[2] is not None else 1
+            plain = _is_truthy(args[3]) if len(args) >= 4 else False
+            if init < 0:
+                init = max(1, len(s) + 1 + init)
+            start = max(0, init - 1)
+            if plain:
+                idx = s.find(pat, start)
+                if idx == -1:
+                    return None
+                return _Multi([float(idx + 1), float(idx + len(pat))])
+            # Simple Lua pattern -> regex conversion for common patterns
+            try:
+                rx = _lua_pattern_to_regex(pat)
+                m = re.search(rx, s[start:])
+                if not m:
+                    return None
+                res = [float(start + m.start() + 1), float(start + m.end())]
+                res.extend(m.groups())
+                return _Multi(res)
+            except re.error:
+                idx = s.find(pat, start)
+                if idx == -1:
+                    return None
+                return _Multi([float(idx + 1), float(idx + len(pat))])
+
+        def _s_match(args: List[Any]) -> Any:
+            s = str(args[0])
+            pat = str(args[1])
+            init = int(_to_num(args[2])) if len(args) >= 3 and args[2] is not None else 1
+            start = max(0, init - 1)
+            try:
+                rx = _lua_pattern_to_regex(pat)
+                m = re.search(rx, s[start:])
+                if not m:
+                    return None
+                if m.groups():
+                    return _Multi(list(m.groups()))
+                return m.group(0)
+            except re.error:
+                return None
+
+        def _s_gsub(args: List[Any]) -> _Multi:
+            s = str(args[0])
+            pat = str(args[1])
+            repl = args[2]
+            try:
+                rx = _lua_pattern_to_regex(pat)
+                if isinstance(repl, str):
+                    out, cnt = re.subn(rx, repl, s)
+                    return _Multi([out, float(cnt)])
+                out, cnt = re.subn(rx, lambda m: _lua_tostring(self._call(repl, [m.group(0)])), s)
+                return _Multi([out, float(cnt)])
+            except re.error:
+                return _Multi([s, 0.0])
+
+        def _s_format(args: List[Any]) -> str:
+            fmt = str(args[0])
+            vals = args[1:]
+            idx = 0
+
+            def _rep(m: re.Match) -> str:
+                nonlocal idx
+                spec = m.group(0)
+                if spec == "%%":
+                    return "%"
+                if idx >= len(vals):
+                    return spec
+                v = vals[idx]
+                idx += 1
+                if spec.endswith(("d", "i", "u", "o", "x", "X")):
+                    try:
+                        return spec % int(_to_num(v))
+                    except Exception:
+                        return str(v)
+                if spec.endswith(("f", "e", "E", "g", "G")):
+                    try:
+                        return spec % _to_num(v)
+                    except Exception:
+                        return str(v)
+                return spec % _lua_tostring(v)
+
+            return re.sub(r"%%|%[-+ #0]*\d*(?:\.\d+)?[diuoxXfFeEgGscq]", _rep, fmt)
+
+        def _s_split(args: List[Any]) -> _LuaTable:
+            s = str(args[0])
+            sep = str(args[1]) if len(args) >= 2 and args[1] is not None else ","
+            parts = s.split(sep) if sep else list(s)
+            res = _LuaTable()
+            for i, p in enumerate(parts, 1):
+                res.set(i, p)
+            return res
+
+        st.set("sub", _s_sub)
+        st.set("find", _s_find)
+        st.set("match", _s_match)
+        st.set("gsub", _s_gsub)
+        st.set("format", _s_format)
+        st.set("split", _s_split)
+        st.set("byte", lambda args: float(ord(str(args[0])[int(_to_num(args[1])) - 1])) if len(args) >= 2 else float(ord(str(args[0])[0])))
+        st.set("char", lambda args: "".join(chr(int(_to_num(a))) for a in args))
+        env.define("string", st)
+
+        # table library
+        tb = _LuaTable()
+
+        def _t_insert(args: List[Any]) -> None:
+            t = args[0]
+            if not isinstance(t, _LuaTable):
+                raise _LuauError("table.insert expects table")
+            n = t.array_len()
+            if len(args) == 2:
+                t.set(n + 1, args[1])
+            elif len(args) >= 3:
+                pos = int(_to_num(args[1]))
+                val = args[2]
+                for i in range(n, pos - 1, -1):
+                    t.set(i + 1, t.get(i))
+                t.set(pos, val)
+
+        def _t_remove(args: List[Any]) -> Any:
+            t = args[0]
+            if not isinstance(t, _LuaTable):
+                return None
+            n = t.array_len()
+            pos = int(_to_num(args[1])) if len(args) >= 2 and args[1] is not None else n
+            if pos < 1 or pos > n:
+                return None
+            val = t.get(pos)
+            for i in range(pos, n):
+                t.set(i, t.get(i + 1))
+            t.set(n, None)
+            return val
+
+        def _t_concat(args: List[Any]) -> str:
+            t = args[0]
+            if not isinstance(t, _LuaTable):
+                return ""
+            sep = str(args[1]) if len(args) >= 2 and args[1] is not None else ""
+            i = int(_to_num(args[2])) if len(args) >= 3 and args[2] is not None else 1
+            j = int(_to_num(args[3])) if len(args) >= 4 and args[3] is not None else t.array_len()
+            return sep.join(_lua_tostring(t.get(k)) for k in range(i, j + 1))
+
+        def _t_sort(args: List[Any]) -> None:
+            t = args[0]
+            if not isinstance(t, _LuaTable):
+                return
+            comp = args[1] if len(args) >= 2 else None
+            n = t.array_len()
+            items = [t.get(i) for i in range(1, n + 1)]
+            if comp is None:
+                from functools import cmp_to_key
+
+                def _cmp(a: Any, b: Any) -> int:
+                    if _lua_lt(a, b):
+                        return -1
+                    if _lua_lt(b, a):
+                        return 1
+                    return 0
+
+                items.sort(key=cmp_to_key(_cmp))
+            else:
+                from functools import cmp_to_key
+
+                def _cmp_fn(a: Any, b: Any) -> int:
+                    if _is_truthy(self._call(comp, [a, b])):
+                        return -1
+                    if _is_truthy(self._call(comp, [b, a])):
+                        return 1
+                    return 0
+
+                items.sort(key=cmp_to_key(_cmp_fn))
+            for i, val in enumerate(items, 1):
+                t.set(i, val)
+
+        def _t_unpack(args: List[Any]) -> _Multi:
+            t = args[0]
+            if not isinstance(t, _LuaTable):
+                return _Multi([])
+            i = int(_to_num(args[1])) if len(args) >= 2 and args[1] is not None else 1
+            j = int(_to_num(args[2])) if len(args) >= 3 and args[2] is not None else t.array_len()
+            return _Multi([t.get(k) for k in range(i, j + 1)])
+
+        def _t_pack(args: List[Any]) -> _LuaTable:
+            t = _LuaTable()
+            for i, v in enumerate(args, 1):
+                t.set(i, v)
+            t.set("n", float(len(args)))
+            return t
+
+        def _t_clone(args: List[Any]) -> _LuaTable:
+            src = args[0]
+            out = _LuaTable()
+            if isinstance(src, _LuaTable):
+                out.data = dict(src.data)
+                out.mt = src.mt
+            return out
+
+        def _t_find(args: List[Any]) -> Any:
+            t = args[0]
+            needle = args[1]
+            if not isinstance(t, _LuaTable):
+                return None
+            init = int(_to_num(args[2])) if len(args) >= 3 and args[2] is not None else 1
+            n = t.array_len()
+            for i in range(init, n + 1):
+                if _lua_eq(t.get(i), needle):
+                    return float(i)
+            return None
+
+        tb.set("insert", _t_insert)
+        tb.set("remove", _t_remove)
+        tb.set("concat", _t_concat)
+        tb.set("sort", _t_sort)
+        tb.set("unpack", _t_unpack)
+        tb.set("pack", _t_pack)
+        tb.set("clone", _t_clone)
+        tb.set("find", _t_find)
+        env.define("table", tb)
+        env.define("unpack", _t_unpack)
+
+        # Roblox Vector3 / CFrame / Color3 / Enum stubs
+        vec3 = _LuaTable()
+
+        def _v3_new(args: List[Any]) -> _LuaTable:
+            t = _LuaTable()
+            x = _to_num(args[0]) if len(args) >= 1 and args[0] is not None else 0.0
+            y = _to_num(args[1]) if len(args) >= 2 and args[1] is not None else 0.0
+            z = _to_num(args[2]) if len(args) >= 3 and args[2] is not None else 0.0
+            t.set("X", x)
+            t.set("Y", y)
+            t.set("Z", z)
+            t.set("x", x)
+            t.set("y", y)
+            t.set("z", z)
+            t.set(1, x)
+            t.set(2, y)
+            t.set(3, z)
+            return t
+
+        vec3.set("new", _v3_new)
+        vec3.set("zero", _v3_new([0.0, 0.0, 0.0]))
+        vec3.set("one", _v3_new([1.0, 1.0, 1.0]))
+        env.define("Vector3", vec3)
+
+        enum_tbl = _LuaTable()
+        part_type = _LuaTable()
+        for nm in ("Block", "Ball", "Cylinder", "Wedge", "CornerWedge"):
+            part_type.set(nm, nm)
+        enum_tbl.set("PartType", part_type)
+        env.define("Enum", enum_tbl)
+
+        # Core globals
+        def _ipairs(args: List[Any]) -> _Multi:
+            t = args[0]
+            def _it(a: List[Any]) -> _Multi:
+                tbl, idx = a[0], int(_to_num(a[1])) + 1
+                if isinstance(tbl, _LuaTable):
+                    v = tbl.get(idx)
+                    if v is not None:
+                        return _Multi([float(idx), v])
+                return _Multi([None])
+            return _Multi([_it, t, 0.0])
+
+        def _next(args: List[Any]) -> _Multi:
+            t = args[0]
+            if not isinstance(t, _LuaTable):
+                return _Multi([None])
+            k = args[1] if len(args) >= 2 else None
+            keys = list(t.data.keys())
+            if k is None:
+                if not keys:
+                    return _Multi([None])
+                tk = keys[0]
+                return _Multi([_untag_key(tk), t.data[tk]])
+            ltk = _lkey(k)
+            try:
+                pos = keys.index(ltk)
+            except ValueError:
+                return _Multi([None])
+            if pos + 1 >= len(keys):
+                return _Multi([None])
+            ntk = keys[pos + 1]
+            return _Multi([_untag_key(ntk), t.data[ntk]])
+
+        def _pairs(args: List[Any]) -> _Multi:
