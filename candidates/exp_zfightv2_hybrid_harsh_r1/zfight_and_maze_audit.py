@@ -797,3 +797,804 @@ def _read_indices(
         return list(raw), None
     unpack_one = struct.Struct(fmt).unpack_from
     return [unpack_one(bin_data, start + i * stride)[0] for i in range(count)], None
+
+def audit_glb_file(path: Path, eps: float) -> dict[str, Any]:
+    report: dict[str, Any] = {
+        "file": str(path),
+        "triangles": 0,
+        "zfight_pairs": 0,
+        "degenerate_triangles": 0,
+        "nonfinite_vertices": 0,
+        "parse_errors": [],
+        "cycle_errors": [],
+        "transform_errors": [],
+        "examples": [],
+    }
+    try:
+        data = path.read_bytes()
+    except Exception as exc:
+        report["parse_errors"].append(f"Failed to read file: {exc}")
+        return report
+
+    gltf, bin_data, err = _parse_glb_chunks(data)
+    if err or gltf is None:
+        report["parse_errors"].append(err or "Unknown GLB parse error")
+        return report
+
+    meshes = gltf.get("meshes", [])
+    nodes = gltf.get("nodes", [])
+    scenes = gltf.get("scenes")
+
+    # Pre-decode mesh primitives once (supports instancing cleanly).
+    decoded_meshes: list[list[tuple[list[tuple[float, float, float]], list[int]]]] = []
+    for m_idx, mesh in enumerate(meshes):
+        prims_out: list[tuple[list[tuple[float, float, float]], list[int]]] = []
+        for p_idx, prim in enumerate(mesh.get("primitives", [])):
+            mode = prim.get("mode", 4)
+            if mode != 4:  # TRIANGLES only
+                continue
+            attrs = prim.get("attributes", {})
+            pos_acc = attrs.get("POSITION")
+            if pos_acc is None:
+                continue
+            positions, perr = _read_positions(gltf, bin_data, pos_acc)
+            if perr or positions is None:
+                report["parse_errors"].append(f"mesh[{m_idx}].prim[{p_idx}]: {perr}")
+                continue
+            if "indices" in prim:
+                indices, ierr = _read_indices(gltf, bin_data, prim["indices"])
+                if ierr or indices is None:
+                    report["parse_errors"].append(f"mesh[{m_idx}].prim[{p_idx}]: {ierr}")
+                    continue
+            else:
+                indices = list(range(len(positions)))
+            # Validate index bounds strictly.
+            plen = len(positions)
+            bad_idx = False
+            for idx in indices:
+                if idx < 0 or idx >= plen:
+                    report["parse_errors"].append(
+                        f"mesh[{m_idx}].prim[{p_idx}]: out-of-range vertex index {idx} (count={plen})"
+                    )
+                    bad_idx = True
+                    break
+            if bad_idx:
+                continue
+            prims_out.append((positions, indices))
+        decoded_meshes.append(prims_out)
+
+    # Determine mutually exclusive scene roots.
+    scene_root_lists: list[list[int]] = []
+    if isinstance(scenes, list) and scenes:
+        for sc in scenes:
+            roots = [int(r) for r in sc.get("nodes", []) if isinstance(r, int) and 0 <= r < len(nodes)]
+            scene_root_lists.append(roots)
+    elif nodes:
+        referenced: set[int] = set()
+        for nd in nodes:
+            for ch in nd.get("children", []):
+                if isinstance(ch, int) and 0 <= ch < len(nodes):
+                    referenced.add(ch)
+        roots = [i for i in range(len(nodes)) if i not in referenced]
+        if not roots:
+            roots = [0]
+        scene_root_lists.append(roots)
+
+    seen_nonfinite: set[tuple[int, int]] = set()
+    visits = 0
+
+    for sc_idx, roots in enumerate(scene_root_lists):
+        axis_buckets: list[list[tuple[Any, ...]]] = [[], [], []]
+        stack: list[tuple[int, tuple[float, ...], frozenset[int]]] = [
+            (r, _IDENTITY, frozenset((r,))) for r in reversed(roots)
+        ]
+
+        while stack:
+            visits += 1
+            if visits > MAX_NODE_VISITS:
+                report["cycle_errors"].append("Node traversal limit exceeded")
+                break
+            n_idx, parent_mat, ancestors = stack.pop()
+            if not (0 <= n_idx < len(nodes)):
+                continue
+            nd = nodes[n_idx]
+            local_mat, ok = _node_local_matrix(nd)
+            if not ok:
+                report["transform_errors"].append(f"node[{n_idx}]: non-finite local transform")
+                continue
+            world_mat = local_mat if _mat_is_identity(parent_mat) else (
+                parent_mat if _mat_is_identity(local_mat) else _mat_mul(parent_mat, local_mat)
+            )
+            if not _mat_is_finite(world_mat):
+                report["transform_errors"].append(f"node[{n_idx}]: non-finite world transform")
+                continue
+
+            mesh_idx = nd.get("mesh")
+            if isinstance(mesh_idx, int) and 0 <= mesh_idx < len(decoded_meshes):
+                is_id = _mat_is_identity(world_mat)
+                m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11 = world_mat[:12]
+                for p_idx, (positions, indices) in enumerate(decoded_meshes[mesh_idx]):
+                    if is_id:
+                        tpos = positions
+                    else:
+                        tpos = [
+                            (
+                                m0*x + m1*y + m2*z + m3,
+                                m4*x + m5*y + m6*z + m7,
+                                m8*x + m9*y + m10*z + m11,
+                            )
+                            for x, y, z in positions
+                        ]
+                    tri_count = len(indices) // 3
+                    report["triangles"] += tri_count
+                    for t_i in range(0, tri_count * 3, 3):
+                        i0, i1, i2 = indices[t_i], indices[t_i + 1], indices[t_i + 2]
+                        p0 = tpos[i0]
+                        p1 = tpos[i1]
+                        p2 = tpos[i2]
+                        bad = False
+                        for vi, vp in ((i0, p0), (i1, p1), (i2, p2)):
+                            if not (_isfinite(vp[0]) and _isfinite(vp[1]) and _isfinite(vp[2])):
+                                seen_nonfinite.add((n_idx, vi))
+                                bad = True
+                        if bad:
+                            continue
+                        built = _build_tri_record(p0, p1, p2)
+                        if built is None:
+                            report["degenerate_triangles"] += 1
+                            continue
+                        ax, rec = built
+                        axis_buckets[ax].append(rec)
+
+            for ch in reversed(nd.get("children", [])):
+                if not isinstance(ch, int) or not (0 <= ch < len(nodes)):
+                    continue
+                if ch in ancestors:
+                    report["cycle_errors"].append(f"Cycle detected: node[{n_idx}] -> node[{ch}]")
+                    continue
+                stack.append((ch, world_mat, ancestors | {ch}))
+
+        # Audit each scene independently for multi-scene isolation.
+        for ax in range(3):
+            bkt = axis_buckets[ax]
+            if len(bkt) >= 2:
+                ov, ex = _detect_axis_zfight(ax, bkt, eps)
+                report["zfight_pairs"] += ov
+                if len(report["examples"]) < 10:
+                    report["examples"].extend(ex[: 10 - len(report["examples"])])
+
+    report["nonfinite_vertices"] = len(seen_nonfinite)
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Luau Lexer, Parser & Lexically-Scoped Evaluator
+# ---------------------------------------------------------------------------
+class _LuauError(Exception):
+    pass
+
+
+class _ReturnSignal(Exception):
+    def __init__(self, values: list[Any]):
+        self.values = values
+
+
+class _BreakSignal(Exception):
+    pass
+
+
+class _ContinueSignal(Exception):
+    pass
+
+
+class _Multi:
+    __slots__ = ("values",)
+
+    def __init__(self, values: list[Any]):
+        self.values = values
+
+
+def _first(val: Any) -> Any:
+    if isinstance(val, _Multi):
+        return val.values[0] if val.values else None
+    return val
+
+
+def _to_values(val: Any) -> list[Any]:
+    if isinstance(val, _Multi):
+        return list(val.values)
+    return [val]
+
+
+def _key_tag(k: Any) -> Any:
+    """Tag Luau table keys so bool (True/False) never collides with int (1/0)."""
+    if k is None:
+        return None
+    if isinstance(k, bool):
+        return ("b", k)
+    if isinstance(k, int):
+        return ("n", k)
+    if isinstance(k, float):
+        if _isfinite(k) and k.is_integer():
+            return ("n", int(k))
+        return ("n", k)
+    if isinstance(k, str):
+        return ("s", k)
+    return ("o", id(k))
+
+
+def _lua_eq(lv: Any, rv: Any) -> bool:
+    """IEEE-754 / Luau equality: NaN ~= NaN, 1 == 1.0, bool ~= number."""
+    if (
+        isinstance(lv, (int, float)) and not isinstance(lv, bool)
+        and isinstance(rv, (int, float)) and not isinstance(rv, bool)
+    ):
+        return lv == rv
+    return _key_tag(lv) == _key_tag(rv)
+
+
+class _LuaTable:
+    __slots__ = ("_map", "_keys", "_order")
+
+    def __init__(self) -> None:
+        self._map: dict[Any, Any] = {}
+        self._keys: dict[Any, Any] = {}
+        self._order: list[Any] = []
+
+    def get(self, k: Any) -> Any:
+        if isinstance(k, float) and math.isnan(k):
+            return None
+        tag = _key_tag(k)
+        if tag is None:
+            return None
+        return self._map.get(tag, None)
+
+    def set(self, k: Any, v: Any) -> None:
+        if isinstance(k, float) and math.isnan(k):
+            return
+        tag = _key_tag(k)
+        if tag is None:
+            return
+        if v is None:
+            if tag in self._map:
+                del self._map[tag]
+                del self._keys[tag]
+                try:
+                    self._order.remove(tag)
+                except ValueError:
+                    pass
+            return
+        if tag not in self._map:
+            self._order.append(tag)
+            self._keys[tag] = k
+        self._map[tag] = v
+
+    def length(self) -> int:
+        n = 0
+        while ("n", n + 1) in self._map:
+            n += 1
+        return n
+
+    def items_in_order(self) -> list[tuple[Any, Any]]:
+        return [(self._keys[tag], self._map[tag]) for tag in self._order if tag in self._map]
+
+    def to_python(self) -> Any:
+        n = self.length()
+        if n > 0 and len(self._map) == n:
+            return [self._map[("n", i)] for i in range(1, n + 1)]
+        out: dict[Any, Any] = {}
+        for k, v in self.items_in_order():
+            out[k] = v
+        return out
+
+
+class _Scope:
+    """Parent-linked lexical scope frame."""
+    __slots__ = ("vars", "parent", "globals", "varargs")
+
+    def __init__(
+        self,
+        parent: _Scope | None = None,
+        globals_tbl: dict[str, Any] | None = None,
+        varargs: tuple[Any, ...] | None = None,
+    ):
+        self.vars: dict[str, Any] = {}
+        self.parent = parent
+        self.varargs = varargs
+        if globals_tbl is not None:
+            self.globals = globals_tbl
+        elif parent is not None:
+            self.globals = parent.globals
+        else:
+            self.globals = {}
+
+    def get_varargs(self) -> tuple[Any, ...]:
+        cur: _Scope | None = self
+        while cur is not None:
+            if cur.varargs is not None:
+                return cur.varargs
+            cur = cur.parent
+        return ()
+
+    def define(self, name: str, value: Any) -> None:
+        self.vars[name] = value
+
+    def get(self, name: str) -> Any:
+        cur: _Scope | None = self
+        while cur is not None:
+            if name in cur.vars:
+                return cur.vars[name]
+            cur = cur.parent
+        return self.globals.get(name, None)
+
+    def assign(self, name: str, value: Any) -> None:
+        cur: _Scope | None = self
+        while cur is not None:
+            if name in cur.vars:
+                cur.vars[name] = value
+                return
+            cur = cur.parent
+        self.globals[name] = value
+
+
+class _LuaFunc:
+    __slots__ = ("params", "vararg", "body", "scope")
+
+    def __init__(self, params: list[str], vararg: bool, body: list[Any], scope: _Scope):
+        self.params = params
+        self.vararg = vararg
+        self.body = body
+        self.scope = scope
+
+
+_KEYWORDS = {
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function",
+    "if", "in", "local", "nil", "not", "or", "repeat", "return", "then",
+    "true", "until", "while",
+}
+
+
+def _match_long_bracket(src: str, pos: int) -> int:
+    """Return length of opening [=[ marker at pos, or -1 if not a long bracket."""
+    if pos >= len(src) or src[pos] != "[":
+        return -1
+    j = pos + 1
+    while j < len(src) and src[j] == "=":
+        j += 1
+    if j < len(src) and src[j] == "[":
+        return j - pos + 1
+    return -1
+
+
+def _tokenize_luau(src: str) -> list[tuple[str, Any]]:
+    toks: list[tuple[str, Any]] = []
+    n = len(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        if ch in " \t\r\n":
+            i += 1
+            continue
+        # Comments
+        if ch == "-" and i + 1 < n and src[i + 1] == "-":
+            i += 2
+            lb = _match_long_bracket(src, i)
+            if lb > 0:
+                eqs = lb - 2
+                close_pat = "]" + ("=" * eqs) + "]"
+                end_pos = src.find(close_pat, i + lb)
+                i = n if end_pos == -1 else end_pos + len(close_pat)
+            else:
+                end_pos = src.find("\n", i)
+                i = n if end_pos == -1 else end_pos + 1
+            continue
+        # Long bracket string
+        if ch == "[":
+            lb = _match_long_bracket(src, i)
+            if lb > 0:
+                eqs = lb - 2
+                close_pat = "]" + ("=" * eqs) + "]"
+                start = i + lb
+                if start < n and src[start] == "\n":
+                    start += 1
+                end_pos = src.find(close_pat, start)
+                if end_pos == -1:
+                    raise _LuauError("Unterminated long string")
+                toks.append(("STR", src[start:end_pos]))
+                i = end_pos + len(close_pat)
+                continue
+        # Quoted string
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            buf: list[str] = []
+            while i < n and src[i] != quote:
+                if src[i] == "\\" and i + 1 < n:
+                    nxt = src[i + 1]
+                    buf.append({"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"', "'": "'"}.get(nxt, nxt))
+                    i += 2
+                else:
+                    buf.append(src[i])
+                    i += 1
+            if i >= n:
+                raise _LuauError("Unterminated string literal")
+            i += 1
+            toks.append(("STR", "".join(buf)))
+            continue
+        # Number
+        if ch.isdigit() or (ch == "." and i + 1 < n and src[i + 1].isdigit()):
+            start = i
+            if ch == "0" and i + 1 < n and src[i + 1] in ("x", "X"):
+                i += 2
+                while i < n and (src[i].isdigit() or src[i] in "abcdefABCDEF_"):
+                    i += 1
+                toks.append(("NUM", int(src[start:i].replace("_", ""), 16)))
+            else:
+                has_dot = False
+                while i < n and (src[i].isdigit() or src[i] == "_" or (src[i] == "." and not has_dot and (i + 1 >= n or src[i + 1] != "."))):
+                    if src[i] == ".":
+                        has_dot = True
+                    i += 1
+                if i < n and src[i] in ("e", "E"):
+                    has_dot = True
+                    i += 1
+                    if i < n and src[i] in ("+", "-"):
+                        i += 1
+                    while i < n and (src[i].isdigit() or src[i] == "_"):
+                        i += 1
+                raw_num = src[start:i].replace("_", "")
+                val: int | float = float(raw_num) if has_dot else int(raw_num)
+                toks.append(("NUM", val))
+            continue
+        # Identifier / Keyword
+        if ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < n and (src[i].isalnum() or src[i] == "_"):
+                i += 1
+            word = src[start:i]
+            if word in _KEYWORDS:
+                toks.append(("KW", word))
+            else:
+                toks.append(("ID", word))
+            continue
+        # Multi-char operators
+        three = src[i:i + 3]
+        if three == "...":
+            toks.append(("OP", three))
+            i += 3
+            continue
+        two = src[i:i + 2]
+        if two in ("==", "~=", "<=", ">=", "..", "//", "->", "::"):
+            toks.append(("OP", two))
+            i += 2
+            continue
+        toks.append(("OP", ch))
+        i += 1
+    toks.append(("EOF", ""))
+    return toks
+
+
+class _LuauParser:
+    def __init__(self, toks: list[tuple[str, Any]]):
+        self.toks = toks
+        self.pos = 0
+
+    def peek(self, off: int = 0) -> tuple[str, Any]:
+        idx = self.pos + off
+        if idx >= len(self.toks):
+            return ("EOF", "")
+        return self.toks[idx]
+
+    def advance(self) -> tuple[str, Any]:
+        t = self.peek()
+        if self.pos < len(self.toks):
+            self.pos += 1
+        return t
+
+    def match(self, kind: str, val: Any = None) -> bool:
+        k, v = self.peek()
+        if k == kind and (val is None or v == val):
+            self.pos += 1
+            return True
+        return False
+
+    def expect(self, kind: str, val: Any = None) -> Any:
+        k, v = self.peek()
+        if k != kind or (val is not None and v != val):
+            raise _LuauError(f"Expected {kind} {val!r}, got {k} {v!r}")
+        self.pos += 1
+        return v
+
+    def skip_type(self) -> None:
+        """Skip a Luau type annotation cleanly."""
+        depth_p = depth_b = depth_a = 0
+        while True:
+            k, v = self.peek()
+            if k == "EOF":
+                break
+            if k == "OP":
+                if v == "(":
+                    depth_p += 1
+                elif v == ")":
+                    if depth_p == 0 and depth_b == 0 and depth_a == 0:
+                        break
+                    depth_p -= 1
+                elif v == "{":
+                    depth_b += 1
+                elif v == "}":
+                    if depth_p == 0 and depth_b == 0 and depth_a == 0:
+                        break
+                    depth_b -= 1
+                elif v == "<":
+                    depth_a += 1
+                elif v == ">":
+                    if depth_p == 0 and depth_b == 0 and depth_a == 0:
+                        break
+                    depth_a = max(0, depth_a - 1)
+                elif v in (",", "=", ";") and depth_p == 0 and depth_b == 0 and depth_a == 0:
+                    break
+                elif v in ("->", "|", "&", "?", ".", ":") or v == "...":
+                    pass
+                elif depth_p == 0 and depth_b == 0 and depth_a == 0:
+                    break
+            elif k == "KW":
+                if depth_p == 0 and depth_b == 0 and depth_a == 0:
+                    break
+            elif k == "ID":
+                self.advance()
+                # Look ahead: stop if next token is NOT part of a type expression.
+                nk, nv = self.peek()
+                if depth_p == 0 and depth_b == 0 and depth_a == 0:
+                    if nk == "OP" and nv in ("|", "&", "?", ".", "<", "->"):
+                        continue
+                    break
+                continue
+            elif k == "STR":
+                pass
+            else:
+                if depth_p == 0 and depth_b == 0 and depth_a == 0:
+                    break
+            self.advance()
+
+    def skip_type_params(self) -> None:
+        if self.match("OP", "<"):
+            depth = 1
+            while depth > 0 and self.peek()[0] != "EOF":
+                _, v = self.advance()
+                if v == "<":
+                    depth += 1
+                elif v == ">":
+                    depth -= 1
+
+    def parse_block(self, stop_kws: set[str]) -> list[Any]:
+        stmts: list[Any] = []
+        while True:
+            while self.match("OP", ";"):
+                pass
+            k, v = self.peek()
+            if k == "EOF" or (k == "KW" and v in stop_kws):
+                break
+            stmts.append(self.parse_stmt())
+        return stmts
+
+    def parse_stmt(self) -> Any:
+        k, v = self.peek()
+        # Luau type alias: `export type T = ...` or `type T = ...`
+        if k == "ID" and v == "export" and self.peek(1) == ("ID", "type") and self.peek(2)[0] == "ID":
+            self.advance()
+            self.advance()
+            self.advance()
+            self.skip_type_params()
+            if self.match("OP", "="):
+                self.skip_type()
+            return ("NOOP",)
+        if k == "ID" and v == "type" and self.peek(1)[0] == "ID" and self.peek(2)[0] == "OP" and self.peek(2)[1] in ("=", "<"):
+            self.advance()
+            self.advance()
+            self.skip_type_params()
+            if self.match("OP", "="):
+                self.skip_type()
+            return ("NOOP",)
+        if k == "ID" and v == "continue":
+            # Treat continue as keyword only when not followed by assignment/call
+            nk, nv = self.peek(1)
+            if nk in ("EOF", "KW") or (nk == "OP" and nv == ";"):
+                self.advance()
+                return ("CONTINUE",)
+
+        if k == "KW":
+            if v == "local":
+                self.advance()
+                if self.match("KW", "function"):
+                    name = self.expect("ID")
+                    self.skip_type_params()
+                    params, vararg, body = self.parse_func_body()
+                    return ("LOCAL_FUNC", name, params, vararg, body)
+                names: list[str] = []
+                while True:
+                    names.append(self.expect("ID"))
+                    if self.match("OP", ":"):
+                        self.skip_type()
+                    if not self.match("OP", ","):
+                        break
+                exprs = self.parse_expr_list() if self.match("OP", "=") else []
+                return ("LOCAL", names, exprs)
+            if v == "function":
+                self.advance()
+                target = [self.expect("ID")]
+                while self.match("OP", "."):
+                    target.append(self.expect("ID"))
+                is_method = False
+                if self.match("OP", ":"):
+                    target.append(self.expect("ID"))
+                    is_method = True
+                self.skip_type_params()
+                params, vararg, body = self.parse_func_body()
+                if is_method:
+                    params = ["self"] + params
+                return ("FUNC_DEF", target, params, vararg, body)
+            if v == "return":
+                self.advance()
+                nk, nv = self.peek()
+                if nk == "EOF" or (nk == "KW" and nv in ("end", "else", "elseif", "until")) or (nk == "OP" and nv == ";"):
+                    return ("RETURN", [])
+                return ("RETURN", self.parse_expr_list())
+            if v == "if":
+                self.advance()
+                branches: list[tuple[Any, list[Any]]] = []
+                cond = self.parse_expr()
+                self.expect("KW", "then")
+                branches.append((cond, self.parse_block({"elseif", "else", "end"})))
+                while self.match("KW", "elseif"):
+                    c2 = self.parse_expr()
+                    self.expect("KW", "then")
+                    branches.append((c2, self.parse_block({"elseif", "else", "end"})))
+                else_body = self.parse_block({"end"}) if self.match("KW", "else") else None
+                self.expect("KW", "end")
+                return ("IF", branches, else_body)
+            if v == "for":
+                self.advance()
+                first_var = self.expect("ID")
+                if self.match("OP", ":"):
+                    self.skip_type()
+                if self.match("OP", "="):
+                    start = self.parse_expr()
+                    self.expect("OP", ",")
+                    stop = self.parse_expr()
+                    step = self.parse_expr() if self.match("OP", ",") else ("NUM", 1)
+                    self.expect("KW", "do")
+                    body = self.parse_block({"end"})
+                    self.expect("KW", "end")
+                    return ("FOR_NUM", first_var, start, stop, step, body)
+                vars_list = [first_var]
+                while self.match("OP", ","):
+                    vars_list.append(self.expect("ID"))
+                    if self.match("OP", ":"):
+                        self.skip_type()
+                self.expect("KW", "in")
+                iters = self.parse_expr_list()
+                self.expect("KW", "do")
+                body = self.parse_block({"end"})
+                self.expect("KW", "end")
+                return ("FOR_IN", vars_list, iters, body)
+            if v == "while":
+                self.advance()
+                cond = self.parse_expr()
+                self.expect("KW", "do")
+                body = self.parse_block({"end"})
+                self.expect("KW", "end")
+                return ("WHILE", cond, body)
+            if v == "repeat":
+                self.advance()
+                body = self.parse_block({"until"})
+                self.expect("KW", "until")
+                cond = self.parse_expr()
+                return ("REPEAT", body, cond)
+            if v == "do":
+                self.advance()
+                body = self.parse_block({"end"})
+                self.expect("KW", "end")
+                return ("DO", body)
+            if v == "break":
+                self.advance()
+                return ("BREAK",)
+
+        # Assignment or call statement
+        first = self.parse_suffixed_expr()
+        if self.peek()[0] == "OP" and self.peek()[1] in (",", "="):
+            targets = [first]
+            while self.match("OP", ","):
+                targets.append(self.parse_suffixed_expr())
+            self.expect("OP", "=")
+            exprs = self.parse_expr_list()
+            return ("ASSIGN", targets, exprs)
+        return ("EXPR_STMT", first)
+
+    def parse_func_body(self) -> tuple[list[str], bool, list[Any]]:
+        self.expect("OP", "(")
+        params: list[str] = []
+        vararg = False
+        while not self.match("OP", ")"):
+            if self.match("OP", "..."):
+                vararg = True
+                if self.match("OP", ":"):
+                    self.skip_type()
+                self.expect("OP", ")")
+                break
+            params.append(self.expect("ID"))
+            if self.match("OP", ":"):
+                self.skip_type()
+            if not self.match("OP", ","):
+                self.expect("OP", ")")
+                break
+        if self.match("OP", ":"):
+            self.skip_type()
+        body = self.parse_block({"end"})
+        self.expect("KW", "end")
+        return params, vararg, body
+
+    def parse_expr_list(self) -> list[Any]:
+        out = [self.parse_expr()]
+        while self.match("OP", ","):
+            out.append(self.parse_expr())
+        return out
+
+    def parse_expr(self) -> Any:
+        return self.parse_if_expr()
+
+    def parse_if_expr(self) -> Any:
+        if self.match("KW", "if"):
+            branches: list[tuple[Any, Any]] = []
+            c = self.parse_or()
+            self.expect("KW", "then")
+            t = self.parse_expr()
+            branches.append((c, t))
+            while self.match("KW", "elseif"):
+                c2 = self.parse_or()
+                self.expect("KW", "then")
+                t2 = self.parse_expr()
+                branches.append((c2, t2))
+            self.expect("KW", "else")
+            e = self.parse_expr()
+            return ("IF_EXPR", branches, e)
+        return self.parse_or()
+
+    def parse_or(self) -> Any:
+        left = self.parse_and()
+        while self.match("KW", "or"):
+            left = ("BIN", "or", left, self.parse_and())
+        return left
+
+    def parse_and(self) -> Any:
+        left = self.parse_cmp()
+        while self.match("KW", "and"):
+            left = ("BIN", "and", left, self.parse_cmp())
+        return left
+
+    def parse_cmp(self) -> Any:
+        left = self.parse_concat()
+        while self.peek()[0] == "OP" and self.peek()[1] in ("<", ">", "<=", ">=", "==", "~="):
+            op = self.advance()[1]
+            left = ("BIN", op, left, self.parse_concat())
+        return left
+
+    def parse_concat(self) -> Any:
+        left = self.parse_add()
+        if self.match("OP", ".."):
+            return ("BIN", "..", left, self.parse_concat())
+        return left
+
+    def parse_add(self) -> Any:
+        left = self.parse_mul()
+        while self.peek()[0] == "OP" and self.peek()[1] in ("+", "-"):
+            op = self.advance()[1]
+            left = ("BIN", op, left, self.parse_mul())
+        return left
+
+    def parse_mul(self) -> Any:
+        left = self.parse_unary()
+        while self.peek()[0] == "OP" and self.peek()[1] in ("*", "/", "//", "%"):
+            op = self.advance()[1]
+            left = ("BIN", op, left, self.parse_unary())
+        return left
