@@ -748,3 +748,754 @@ def _audit_scene_triangles(
     for bucket in grid.values():
         blen = len(bucket)
         if blen < 2:
+
+            continue
+        for a in range(blen):
+            i = bucket[a]
+            minxi = bminx[i] - pad
+            maxxi = bmaxx[i] + pad
+            minyi = bminy[i] - pad
+            maxyi = bmaxy[i] + pad
+            minzi = bminz[i] - pad
+            maxzi = bmaxz[i] + pad
+            nxi, nyi, nzi = nx_arr[i], ny_arr[i], nz_arr[i]
+            for b in range(a + 1, blen):
+                j = bucket[b]
+                if (
+                    maxxi < bminx[j] or bmaxx[j] < minxi or
+                    maxyi < bminy[j] or bmaxy[j] < minyi or
+                    maxzi < bminz[j] or bmaxz[j] < minzi
+                ):
+                    continue
+                nd = nxi * nx_arr[j] + nyi * ny_arr[j] + nzi * nz_arr[j]
+                if nd < COS_TILT_TOL and nd > -COS_TILT_TOL:
+                    continue
+                check_pair(i, j)
+
+    # 2. Large vs Large
+    n_large = len(large_tris)
+    if n_large >= 2:
+        for a in range(n_large):
+            i = large_tris[a]
+            for b in range(a + 1, n_large):
+                check_pair(i, large_tris[b])
+
+    # 3. Large vs Small
+    if n_large > 0 and small_tris:
+        for i in large_tris:
+            minxi = bminx[i] - pad
+            maxxi = bmaxx[i] + pad
+            minyi = bminy[i] - pad
+            maxyi = bmaxy[i] + pad
+            minzi = bminz[i] - pad
+            maxzi = bmaxz[i] + pad
+            nxi, nyi, nzi = nx_arr[i], ny_arr[i], nz_arr[i]
+            for j in small_tris:
+                if (
+                    maxxi < bminx[j] or bmaxx[j] < minxi or
+                    maxyi < bminy[j] or bmaxy[j] < minyi or
+                    maxzi < bminz[j] or bmaxz[j] < minzi
+                ):
+                    continue
+                nd = nxi * nx_arr[j] + nyi * ny_arr[j] + nzi * nz_arr[j]
+                if nd < COS_TILT_TOL and nd > -COS_TILT_TOL:
+                    continue
+                check_pair(i, j)
+
+    return issues
+
+
+def audit_glb_file(filepath: str, eps: float) -> Dict[str, Any]:
+    result: Dict[str, Any] = {
+        "file": filepath,
+        "triangles": 0,
+        "zfights": 0,
+        "degenerate": 0,
+        "nan_inf": 0,
+        "parse_errors": 0,
+        "cycles": 0,
+        "issues": [],
+    }
+
+    gltf, bin_chunk, err = _parse_glb(filepath)
+    if err or gltf is None:
+        result["parse_errors"] += 1
+        result["issues"].append({
+            "type": "parse_error",
+            "file": filepath,
+            "message": err or "Unknown GLB parse error",
+        })
+        return result
+
+    nodes = gltf.get("nodes", [])
+    meshes = gltf.get("meshes", [])
+    if not isinstance(nodes, list):
+        nodes = []
+    if not isinstance(meshes, list):
+        meshes = []
+
+    # Always detect node cycles across the entire nodes array (even if NO scenes array)
+    cycle_msgs = _detect_node_cycles(nodes)
+    for msg in cycle_msgs:
+        result["cycles"] += 1
+        result["issues"].append({
+            "type": "cycle",
+            "file": filepath,
+            "message": msg,
+        })
+
+    # Cache parsed mesh primitives: mesh_idx -> list of (pos_flat, indices_or_None)
+    mesh_cache: Dict[int, List[Tuple[Sequence[float], Optional[Sequence[int]]]]] = {}
+
+    def get_mesh_prims(mesh_idx: int) -> List[Tuple[Sequence[float], Optional[Sequence[int]]]]:
+        if mesh_idx in mesh_cache:
+            return mesh_cache[mesh_idx]
+        prims_out: List[Tuple[Sequence[float], Optional[Sequence[int]]]] = []
+        if mesh_idx < 0 or mesh_idx >= len(meshes):
+            result["parse_errors"] += 1
+            result["issues"].append({
+                "type": "parse_error",
+                "file": filepath,
+                "message": f"Mesh index {mesh_idx} out of range",
+            })
+            mesh_cache[mesh_idx] = prims_out
+            return prims_out
+
+        mesh = meshes[mesh_idx]
+        if not isinstance(mesh, dict):
+            mesh_cache[mesh_idx] = prims_out
+            return prims_out
+
+        for pi, prim in enumerate(mesh.get("primitives", [])):
+            if not isinstance(prim, dict):
+                continue
+            mode = prim.get("mode", 4)
+            if mode != 4:  # TRIANGLES only
+                continue
+            attrs = prim.get("attributes", {})
+            if not isinstance(attrs, dict) or "POSITION" not in attrs:
+                continue
+            pos_acc_idx = attrs["POSITION"]
+            pos_flat, perr = _read_accessor_raw(
+                gltf, bin_chunk, pos_acc_idx,
+                expected_type="VEC3",
+                allowed_comp_types=(COMP_FLOAT,),
+            )
+            if perr or pos_flat is None:
+                result["parse_errors"] += 1
+                result["issues"].append({
+                    "type": "parse_error",
+                    "file": filepath,
+                    "message": f"Mesh {mesh_idx} prim {pi} POSITION error: {perr}",
+                })
+                continue
+
+            indices_flat: Optional[Sequence[int]] = None
+            if "indices" in prim:
+                idx_acc_idx = prim["indices"]
+                indices_flat, ierr = _read_accessor_raw(
+                    gltf, bin_chunk, idx_acc_idx,
+                    expected_type="SCALAR",
+                    allowed_comp_types=(COMP_UBYTE, COMP_USHORT, COMP_UINT),
+                )
+                if ierr or indices_flat is None:
+                    result["parse_errors"] += 1
+                    result["issues"].append({
+                        "type": "parse_error",
+                        "file": filepath,
+                        "message": f"Mesh {mesh_idx} prim {pi} indices error: {ierr}",
+                    })
+                    continue
+
+            prims_out.append((pos_flat, indices_flat))
+
+        mesh_cache[mesh_idx] = prims_out
+        return prims_out
+
+    # Determine scenes to audit independently (multi-scene isolation)
+    scenes = gltf.get("scenes", [])
+    scene_groups: List[Tuple[str, List[int]]] = []
+    if isinstance(scenes, list) and len(scenes) > 0:
+        active_idx = gltf.get("scene")
+        if isinstance(active_idx, int) and 0 <= active_idx < len(scenes):
+            sc = scenes[active_idx]
+            roots = sc.get("nodes", []) if isinstance(sc, dict) else []
+            scene_groups.append((f"scene[{active_idx}]", [r for r in roots if isinstance(r, int)]))
+        else:
+            for si, sc in enumerate(scenes):
+                if isinstance(sc, dict):
+                    roots = sc.get("nodes", [])
+                    scene_groups.append((f"scene[{si}]", [r for r in roots if isinstance(r, int)]))
+    elif nodes:
+        # No scenes array: audit root nodes (nodes not referenced as a child of another node)
+        child_set = set()
+        for nd in nodes:
+            if isinstance(nd, dict):
+                for c in nd.get("children", []):
+                    if isinstance(c, int):
+                        child_set.add(c)
+        roots = [i for i in range(len(nodes)) if i not in child_set]
+        if roots:
+            scene_groups.append(("default", roots))
+
+    for scene_label, root_nodes in scene_groups:
+        # Flat arrays per scene
+        vx: List[float] = []
+        vy: List[float] = []
+        vz: List[float] = []
+        nx_arr: List[float] = []
+        ny_arr: List[float] = []
+        nz_arr: List[float] = []
+        bminx: List[float] = []
+        bmaxx: List[float] = []
+        bminy: List[float] = []
+        bmaxy: List[float] = []
+        bminz: List[float] = []
+        bmaxz: List[float] = []
+        max_coords: List[float] = []
+
+        # Iterative DFS with active path set to avoid hanging on cycles while allowing instancing
+        stack: List[Tuple[int, Tuple[float, ...], frozenset]] = []
+        ident = _mat4_identity()
+        for r in root_nodes:
+            if 0 <= r < len(nodes):
+                stack.append((r, ident, frozenset((r,))))
+
+        while stack:
+            node_idx, parent_mat, path = stack.pop()
+            node = nodes[node_idx]
+            if not isinstance(node, dict):
+                continue
+
+            local_mat = _node_local_matrix(node)
+            if _is_identity_mat(parent_mat):
+                world_mat = local_mat
+            elif _is_identity_mat(local_mat):
+                world_mat = parent_mat
+            else:
+                world_mat = _mat4_mul(parent_mat, local_mat)
+
+            mat_finite = all(_is_finite(v) for v in world_mat)
+
+            if "mesh" in node and isinstance(node["mesh"], int):
+                prims = get_mesh_prims(node["mesh"])
+                m0, m1, m2 = world_mat[0], world_mat[1], world_mat[2]
+                m4, m5, m6 = world_mat[4], world_mat[5], world_mat[6]
+                m8, m9, m10 = world_mat[8], world_mat[9], world_mat[10]
+                m12, m13, m14 = world_mat[12], world_mat[13], world_mat[14]
+                is_id = _is_identity_mat(world_mat)
+
+                for pos_flat, indices_flat in prims:
+                    vcount = len(pos_flat) // 3
+                    if not mat_finite:
+                        # Non-finite transform corrupts all vertices in this mesh
+                        tri_count = (len(indices_flat) // 3) if indices_flat is not None else (vcount // 3)
+                        result["triangles"] += tri_count
+                        result["nan_inf"] += max(1, tri_count)
+                        result["issues"].append({
+                            "type": "nan_inf",
+                            "file": filepath,
+                            "scene": scene_label,
+                            "node": node_idx,
+                            "message": f"Non-finite transform on node {node_idx} in {scene_label}",
+                        })
+                        continue
+
+                    if indices_flat is not None:
+                        num_idx = len(indices_flat)
+                        num_tris = num_idx // 3
+                        result["triangles"] += num_tris
+                        for t in range(0, num_tris * 3, 3):
+                            i0 = indices_flat[t]
+                            i1 = indices_flat[t + 1]
+                            i2 = indices_flat[t + 2]
+                            if i0 >= vcount or i1 >= vcount or i2 >= vcount or i0 < 0 or i1 < 0 or i2 < 0:
+                                result["parse_errors"] += 1
+                                result["issues"].append({
+                                    "type": "parse_error",
+                                    "file": filepath,
+                                    "scene": scene_label,
+                                    "message": f"Out-of-range vertex index ({i0},{i1},{i2}) >= {vcount}",
+                                })
+                                continue
+                            p0, p1, p2 = i0 * 3, i1 * 3, i2 * 3
+                            px0, py0, pz0 = pos_flat[p0], pos_flat[p0 + 1], pos_flat[p0 + 2]
+                            px1, py1, pz1 = pos_flat[p1], pos_flat[p1 + 1], pos_flat[p1 + 2]
+                            px2, py2, pz2 = pos_flat[p2], pos_flat[p2 + 1], pos_flat[p2 + 2]
+                            if is_id:
+                                x0, y0, z0 = px0, py0, pz0
+                                x1, y1, z1 = px1, py1, pz1
+                                x2, y2, z2 = px2, py2, pz2
+                            else:
+                                x0 = m0 * px0 + m4 * py0 + m8 * pz0 + m12
+                                y0 = m1 * px0 + m5 * py0 + m9 * pz0 + m13
+                                z0 = m2 * px0 + m6 * py0 + m10 * pz0 + m14
+                                x1 = m0 * px1 + m4 * py1 + m8 * pz1 + m12
+                                y1 = m1 * px1 + m5 * py1 + m9 * pz1 + m13
+                                z1 = m2 * px1 + m6 * py1 + m10 * pz1 + m14
+                                x2 = m0 * px2 + m4 * py2 + m8 * pz2 + m12
+                                y2 = m1 * px2 + m5 * py2 + m9 * pz2 + m13
+                                z2 = m2 * px2 + m6 * py2 + m10 * pz2 + m14
+
+                            st, tnx, tny, tnz, mc = _compute_tri_geometry(x0, y0, z0, x1, y1, z1, x2, y2, z2)
+                            if st == 1:
+                                result["nan_inf"] += 1
+                                result["issues"].append({
+                                    "type": "nan_inf",
+                                    "file": filepath,
+                                    "scene": scene_label,
+                                    "message": f"NaN/Inf vertex in {scene_label}",
+                                })
+                                continue
+                            if st == 2:
+                                result["degenerate"] += 1
+                                result["issues"].append({
+                                    "type": "degenerate",
+                                    "file": filepath,
+                                    "scene": scene_label,
+                                    "message": f"Degenerate zero-area triangle in {scene_label}",
+                                })
+                                continue
+
+                            vx.append(x0); vx.append(x1); vx.append(x2)
+                            vy.append(y0); vy.append(y1); vy.append(y2)
+                            vz.append(z0); vz.append(z1); vz.append(z2)
+                            nx_arr.append(tnx); ny_arr.append(tny); nz_arr.append(tnz)
+                            bminx.append(x0 if (x0 <= x1 and x0 <= x2) else (x1 if x1 <= x2 else x2))
+                            bmaxx.append(x0 if (x0 >= x1 and x0 >= x2) else (x1 if x1 >= x2 else x2))
+                            bminy.append(y0 if (y0 <= y1 and y0 <= y2) else (y1 if y1 <= y2 else y2))
+                            bmaxy.append(y0 if (y0 >= y1 and y0 >= y2) else (y1 if y1 >= y2 else y2))
+                            bminz.append(z0 if (z0 <= z1 and z0 <= z2) else (z1 if z1 <= z2 else z2))
+                            bmaxz.append(z0 if (z0 >= z1 and z0 >= z2) else (z1 if z1 >= z2 else z2))
+                            max_coords.append(mc)
+                    else:
+                        num_tris = vcount // 3
+                        result["triangles"] += num_tris
+                        for t in range(0, num_tris * 9, 9):
+                            px0, py0, pz0 = pos_flat[t], pos_flat[t + 1], pos_flat[t + 2]
+                            px1, py1, pz1 = pos_flat[t + 3], pos_flat[t + 4], pos_flat[t + 5]
+                            px2, py2, pz2 = pos_flat[t + 6], pos_flat[t + 7], pos_flat[t + 8]
+                            if is_id:
+                                x0, y0, z0 = px0, py0, pz0
+                                x1, y1, z1 = px1, py1, pz1
+                                x2, y2, z2 = px2, py2, pz2
+                            else:
+                                x0 = m0 * px0 + m4 * py0 + m8 * pz0 + m12
+                                y0 = m1 * px0 + m5 * py0 + m9 * pz0 + m13
+                                z0 = m2 * px0 + m6 * py0 + m10 * pz0 + m14
+                                x1 = m0 * px1 + m4 * py1 + m8 * pz1 + m12
+                                y1 = m1 * px1 + m5 * py1 + m9 * pz1 + m13
+                                z1 = m2 * px1 + m6 * py1 + m10 * pz1 + m14
+                                x2 = m0 * px2 + m4 * py2 + m8 * pz2 + m12
+                                y2 = m1 * px2 + m5 * py2 + m9 * pz2 + m13
+                                z2 = m2 * px2 + m6 * py2 + m10 * pz2 + m14
+
+                            st, tnx, tny, tnz, mc = _compute_tri_geometry(x0, y0, z0, x1, y1, z1, x2, y2, z2)
+                            if st == 1:
+                                result["nan_inf"] += 1
+                                result["issues"].append({
+                                    "type": "nan_inf",
+                                    "file": filepath,
+                                    "scene": scene_label,
+                                    "message": f"NaN/Inf vertex in {scene_label}",
+                                })
+                                continue
+                            if st == 2:
+                                result["degenerate"] += 1
+                                result["issues"].append({
+                                    "type": "degenerate",
+                                    "file": filepath,
+                                    "scene": scene_label,
+                                    "message": f"Degenerate zero-area triangle in {scene_label}",
+                                })
+                                continue
+
+                            vx.append(x0); vx.append(x1); vx.append(x2)
+                            vy.append(y0); vy.append(y1); vy.append(y2)
+                            vz.append(z0); vz.append(z1); vz.append(z2)
+                            nx_arr.append(tnx); ny_arr.append(tny); nz_arr.append(tnz)
+                            bminx.append(x0 if (x0 <= x1 and x0 <= x2) else (x1 if x1 <= x2 else x2))
+                            bmaxx.append(x0 if (x0 >= x1 and x0 >= x2) else (x1 if x1 >= x2 else x2))
+                            bminy.append(y0 if (y0 <= y1 and y0 <= y2) else (y1 if y1 <= y2 else y2))
+                            bmaxy.append(y0 if (y0 >= y1 and y0 >= y2) else (y1 if y1 >= y2 else y2))
+                            bminz.append(z0 if (z0 <= z1 and z0 <= z2) else (z1 if z1 <= z2 else z2))
+                            bmaxz.append(z0 if (z0 >= z1 and z0 >= z2) else (z1 if z1 >= z2 else z2))
+                            max_coords.append(mc)
+
+            children = node.get("children", [])
+            if isinstance(children, list):
+                for c in children:
+                    if not isinstance(c, int) or c < 0 or c >= len(nodes):
+                        continue
+                    if c in path:
+                        # Already flagged in global cycle check; do not recurse infinitely
+                        continue
+                    stack.append((c, world_mat, path | {c}))
+
+        scene_issues = _audit_scene_triangles(
+            vx, vy, vz, nx_arr, ny_arr, nz_arr,
+            bminx, bmaxx, bminy, bmaxy, bminz, bmaxz,
+            max_coords, eps, filepath, scene_label,
+        )
+        result["zfights"] += len(scene_issues)
+        result["issues"].extend(scene_issues)
+
+    return result
+
+
+def audit_glb_dir(glb_dir: str, eps: float) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "dir": glb_dir,
+        "files_scanned": 0,
+        "triangles_checked": 0,
+        "zfights": 0,
+        "degenerate": 0,
+        "nan_inf": 0,
+        "parse_errors": 0,
+        "cycles": 0,
+        "issues": [],
+    }
+    if not os.path.isdir(glb_dir):
+        out["parse_errors"] += 1
+        out["issues"].append({
+            "type": "missing_dir",
+            "file": glb_dir,
+            "message": f"Missing GLB directory: {glb_dir}",
+        })
+        return out
+
+    glb_files: List[str] = []
+    for root, _, files in os.walk(glb_dir):
+        for fn in sorted(files):
+            if fn.lower().endswith(".glb"):
+                glb_files.append(os.path.join(root, fn))
+    glb_files.sort()
+
+    for fp in glb_files:
+        out["files_scanned"] += 1
+        res = audit_glb_file(fp, eps)
+        out["triangles_checked"] += res["triangles"]
+        out["zfights"] += res["zfights"]
+        out["degenerate"] += res["degenerate"]
+        out["nan_inf"] += res["nan_inf"]
+        out["parse_errors"] += res["parse_errors"]
+        out["cycles"] += res["cycles"]
+        out["issues"].extend(res["issues"])
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Luau Lexer, Parser & Interpreter
+# ---------------------------------------------------------------------------
+
+def _tkey(k: Any) -> Tuple[int, Any]:
+    """Normalize Lua table keys so bool True/False never collide with int 1/0."""
+    if isinstance(k, bool):
+        return (1, k)
+    if isinstance(k, int):
+        return (2, k)
+    if isinstance(k, float):
+        if math.isfinite(k) and k.is_integer():
+            return (2, int(k))
+        if math.isnan(k):
+            return (5, "nan")
+        return (2, k)
+    if isinstance(k, str):
+        return (3, k)
+    return (4, id(k))
+
+
+class LuaTable:
+    __slots__ = ("_map", "_keys")
+
+    def __init__(self) -> None:
+        self._map: Dict[Tuple[int, Any], Any] = {}
+        self._keys: Dict[Tuple[int, Any], Any] = {}
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        return self._map.get(_tkey(key), default)
+
+    def set(self, key: Any, val: Any) -> None:
+        tk = _tkey(key)
+        if val is None:
+            self._map.pop(tk, None)
+            self._keys.pop(tk, None)
+        else:
+            self._map[tk] = val
+            self._keys[tk] = key
+
+    def raw_items(self) -> List[Tuple[Any, Any]]:
+        return [(self._keys[tk], self._map[tk]) for tk in self._map]
+
+    def length(self) -> int:
+        i = 1
+        while (2, i) in self._map:
+            i += 1
+        return i - 1
+
+    def to_list(self) -> List[Any]:
+        out: List[Any] = []
+        i = 1
+        while (2, i) in self._map:
+            out.append(self._map[(2, i)])
+            i += 1
+        return out
+
+
+class MultiVal:
+    __slots__ = ("vals",)
+
+    def __init__(self, vals: Tuple[Any, ...]) -> None:
+        self.vals = vals
+
+
+def _first_val(v: Any) -> Any:
+    if isinstance(v, MultiVal):
+        return v.vals[0] if v.vals else None
+    return v
+
+
+def _expand_vals(args: Sequence[Any]) -> List[Any]:
+    out: List[Any] = []
+    n = len(args)
+    for idx, a in enumerate(args):
+        if isinstance(a, MultiVal):
+            if idx == n - 1:
+                out.extend(a.vals)
+            else:
+                out.append(a.vals[0] if a.vals else None)
+        else:
+            out.append(a)
+    return out
+
+
+def _lua_truthy(v: Any) -> bool:
+    return v is not None and v is not False
+
+
+def _lua_tonum(v: Any) -> float:
+    if isinstance(v, bool):
+        raise ValueError("Cannot convert bool to number")
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        return float(v.strip())
+    raise ValueError(f"Cannot convert {type(v).__name__} to number")
+
+
+def _safe_div(a: float, b: float) -> float:
+    if b == 0.0:
+        if math.isnan(a) or a == 0.0:
+            return float("nan")
+        return math.copysign(float("inf"), a) * (1.0 if not math.copysign(1.0, b) < 0 else -1.0)
+    try:
+        return a / b
+    except OverflowError:
+        return math.copysign(float("inf"), a * b)
+
+
+def _safe_mod(a: float, b: float) -> float:
+    if b == 0.0 or math.isnan(a) or math.isnan(b):
+        return float("nan")
+    try:
+        return a - math.floor(a / b) * b
+    except (ValueError, OverflowError, ZeroDivisionError):
+        return float("nan")
+
+
+def _safe_pow(a: float, b: float) -> float:
+    try:
+        return float(math.pow(a, b))
+    except ValueError:
+        return float("nan")
+    except OverflowError:
+        return float("inf")
+
+
+def _safe_sqrt(a: float) -> float:
+    if math.isnan(a) or a < 0.0:
+        return float("nan")
+    return math.sqrt(a)
+
+
+# --- Luau Tokenizer ---
+
+KEYWORDS = {
+    "and", "break", "continue", "do", "else", "elseif", "end",
+    "false", "for", "function", "if", "in", "local", "nil",
+    "not", "or", "repeat", "return", "then", "true", "until", "while",
+}
+
+Token = Tuple[str, Any, int]  # (kind, value, line)
+
+
+def _match_long_bracket(src: str, pos: int) -> int:
+    """If src[pos:] starts with [=[ , return number of '=' chars, else -1."""
+    if pos >= len(src) or src[pos] != "[":
+        return -1
+    j = pos + 1
+    while j < len(src) and src[j] == "=":
+        j += 1
+    if j < len(src) and src[j] == "[":
+        return j - (pos + 1)
+    return -1
+
+
+def _read_long_bracket(src: str, pos: int, eq_count: int) -> Tuple[str, int]:
+    """Read long bracket starting at '[' and return (content, new_pos)."""
+    start = pos + 2 + eq_count
+    if start < len(src) and src[start] == "\n":
+        start += 1
+    elif start + 1 < len(src) and src[start:start + 2] == "\r\n":
+        start += 2
+    closing = "]" + ("=" * eq_count) + "]"
+    end = src.find(closing, start)
+    if end == -1:
+        raise SyntaxError("Unterminated long bracket string or comment")
+    return src[start:end], end + len(closing)
+
+
+def tokenize_luau(src: str) -> List[Token]:
+    tokens: List[Token] = []
+    n = len(src)
+    i = 0
+    line = 1
+
+    multi_ops = (
+        "...", "..=", "==", "~=", "<=", ">=", "//", "..",
+        "->", "::", "+=", "-=", "*=", "/=", "%=", "^=",
+    )
+
+    while i < n:
+        ch = src[i]
+        # Whitespace
+        if ch in " \t\r\f\v":
+            i += 1
+            continue
+        if ch == "\n":
+            line += 1
+            i += 1
+            continue
+        # Comments
+        if ch == "-" and i + 1 < n and src[i + 1] == "-":
+            eq = _match_long_bracket(src, i + 2)
+            if eq >= 0:
+                content, i = _read_long_bracket(src, i + 2, eq)
+                line += content.count("\n")
+            else:
+                j = src.find("\n", i + 2)
+                i = n if j == -1 else j
+            continue
+        # Long bracket string
+        if ch == "[":
+            eq = _match_long_bracket(src, i)
+            if eq >= 0:
+                content, i = _read_long_bracket(src, i, eq)
+                line += content.count("\n")
+                tokens.append(("STR", content, line))
+                continue
+        # Quoted string
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            buf: List[str] = []
+            while i < n and src[i] != quote:
+                c = src[i]
+                if c == "\\":
+                    i += 1
+                    if i >= n:
+                        raise SyntaxError(f"Unterminated escape at line {line}")
+                    ec = src[i]
+                    esc = {
+                        "n": "\n", "t": "\t", "r": "\r", "\\": "\\",
+                        '"': '"', "'": "'", "a": "\a", "b": "\b", "f": "\f", "v": "\v",
+                    }
+                    if ec in esc:
+                        buf.append(esc[ec])
+                        i += 1
+                    elif ec == "\n":
+                        buf.append("\n")
+                        line += 1
+                        i += 1
+                    elif ec.isdigit():
+                        j = i
+                        while j < n and j < i + 3 and src[j].isdigit():
+                            j += 1
+                        buf.append(chr(int(src[i:j]) & 0xFF))
+                        i = j
+                    else:
+                        buf.append(ec)
+                        i += 1
+                else:
+                    if c == "\n":
+                        line += 1
+                    buf.append(c)
+                    i += 1
+            if i >= n:
+                raise SyntaxError(f"Unterminated string at line {line}")
+            i += 1
+            tokens.append(("STR", "".join(buf), line))
+            continue
+        # Number
+        if ch.isdigit() or (ch == "." and i + 1 < n and src[i + 1].isdigit()):
+            j = i
+            if src[j] == "0" and j + 1 < n and src[j + 1] in "xX":
+                j += 2
+                while j < n and (src[j].isdigit() or src[j] in "abcdefABCDEF_"):
+                    j += 1
+                val = float(int(src[i:j].replace("_", ""), 16))
+            else:
+                while j < n and (src[j].isdigit() or src[j] == "_"):
+                    j += 1
+                if j < n and src[j] == "." and (j + 1 >= n or src[j + 1] != "."):
+                    j += 1
+                    while j < n and (src[j].isdigit() or src[j] == "_"):
+                        j += 1
+                if j < n and src[j] in "eE":
+                    j += 1
+                    if j < n and src[j] in "+-":
+                        j += 1
+                    while j < n and (src[j].isdigit() or src[j] == "_"):
+                        j += 1
+                num_str = src[i:j].replace("_", "")
+                if "." in num_str or "e" in num_str or "E" in num_str:
+                    val = float(num_str)
+                else:
+                    val = int(num_str)
+            tokens.append(("NUM", val, line))
+            i = j
+            continue
+        # Identifier / Keyword
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            ident = src[i:j]
+            if ident in KEYWORDS:
+                tokens.append(("KW", ident, line))
+            else:
+                tokens.append(("ID", ident, line))
+            i = j
+            continue
+        # Multi-char operators
+        matched = False
+        for op in multi_ops:
+            if src.startswith(op, i):
+                tokens.append(("OP", op, line))
+                i += len(op)
+                matched = True
+                break
+        if matched:
+            continue
+        # Single-char operators / punctuation
+        if ch in "+-*/%^#=<>&|?:;,.()[]{}":
+            tokens.append(("OP", ch, line))
+            i += 1
+            continue
+        raise SyntaxError(f"Unexpected character {ch!r} at line {line}")
+
+    tokens.append(("EOF", None, line))
+    return tokens
+
+
