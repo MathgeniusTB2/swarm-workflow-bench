@@ -3597,3 +3597,341 @@ def _audit_preset_table(preset: _LuaTable, eps: float, stats: Dict[str, int]) ->
         stats["parts_checked"] += 1
 
         pos_raw = _lookup_alias(part, POS_ALIAS_KEYS)
+        size_raw = _lookup_alias(part, SIZE_ALIAS_KEYS)
+        rot_raw = _lookup_alias(part, ROT_ALIAS_KEYS)
+        shape_raw = _lookup_alias(part, SHAPE_ALIAS_KEYS)
+
+        pos, pos_ok = _extract_vec3(pos_raw, (0.0, 0.0, 0.0))
+        size, size_ok = _extract_vec3(size_raw, (1.0, 1.0, 1.0))
+        rot, rot_ok = _extract_vec3(rot_raw, (0.0, 0.0, 0.0))
+
+        if not pos_ok or not size_ok:
+            stats["parse_errors"] += 1
+            continue
+
+        px, py, pz = pos
+        sx, sy, sz = size
+        rx, ry, rz = rot
+
+        rot_finite = rot_ok and math.isfinite(rx) and math.isfinite(ry) and math.isfinite(rz)
+        if not rot_finite:
+            stats["non_finite_rotations"] += 1
+
+        # Independent OOB and non-positive size checks (never skip OOB when size <= 0!)
+        pos_finite = math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)
+        if not pos_finite or abs(px) > 40.0 or abs(pz) > 40.0 or py < -18.0 or py > 56.0:
+            stats["out_of_bounds_parts"] += 1
+
+        size_finite = math.isfinite(sx) and math.isfinite(sy) and math.isfinite(sz)
+        if not size_finite or sx <= 0.0 or sy <= 0.0 or sz <= 0.0:
+            stats["non_positive_sizes"] += 1
+
+        # Determine shape (exclude non-Block shapes from Block face overlap)
+        shape = "Block"
+        if shape_raw is None:
+            for sk in ("s", "S"):
+                sv = part.get(sk)
+                if isinstance(sv, str):
+                    shape_raw = sv
+                    break
+        if shape_raw is not None:
+            s_str = str(shape_raw)
+            if s_str.startswith("Enum.PartType."):
+                s_str = s_str.split(".")[-1]
+            shape = s_str
+        if shape.lower() != "block":
+            continue
+
+        if not (pos_finite and size_finite and rot_finite and sx > 0.0 and sy > 0.0 and sz > 0.0):
+            continue
+
+        faces.extend(_block_faces(p_idx, pos, size, rot))
+
+    # Fast 3D AABB sweep-and-prune for Block face overlaps
+    if len(faces) >= 2:
+        faces.sort(key=lambda f: f[3])
+        nf = len(faces)
+        for i in range(nf):
+            fa = faces[i]
+            a_xmax = fa[4] + eps
+            a_ymin = fa[5] - eps
+            a_ymax = fa[6] + eps
+            a_zmin = fa[7] - eps
+            a_zmax = fa[8] + eps
+            for j in range(i + 1, nf):
+                fb = faces[j]
+                if fb[3] > a_xmax:
+                    break
+                if fb[5] > a_ymax or fb[6] < a_ymin:
+                    continue
+                if fb[7] > a_zmax or fb[8] < a_zmin:
+                    continue
+                if _faces_overlap_area(fa, fb, eps):
+                    stats["zfight_pairs"] += 1
+
+
+def _audit_luau_file(path: str, eps: float) -> Dict[str, int]:
+    stats: Dict[str, int] = {
+        "files_checked": 1,
+        "presets_checked": 0,
+        "parts_checked": 0,
+        "zfight_pairs": 0,
+        "out_of_bounds_parts": 0,
+        "non_positive_sizes": 0,
+        "non_finite_rotations": 0,
+        "parse_errors": 0,
+    }
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            src = fh.read()
+    except OSError:
+        stats["parse_errors"] += 1
+        return stats
+
+    try:
+        vm = _LuauVM()
+        result = vm.run(src)
+    except Exception:
+        stats["parse_errors"] += 1
+        return stats
+
+    if not isinstance(result, _LuaTable):
+        return stats
+
+    # Single preset returned directly (`return { parts = { ... } }`)
+    if _lookup_alias(result, ("parts", "Parts")) is not None:
+        stats["presets_checked"] += 1
+        _audit_preset_table(result, eps, stats)
+        return stats
+
+    # List/dict/mixed presets table (`return { {parts=...}, RoomA = {parts=...} }`)
+    for entry in result.iter_all_values():
+        if isinstance(entry, _LuaTable) and _lookup_alias(entry, ("parts", "Parts")) is not None:
+            stats["presets_checked"] += 1
+            _audit_preset_table(entry, eps, stats)
+    return stats
+
+
+def _audit_blocks_dir(blocks_dir: str, eps: float) -> Dict[str, Any]:
+    totals: Dict[str, Any] = {
+        "files_checked": 0,
+        "presets_checked": 0,
+        "parts_checked": 0,
+        "zfight_pairs": 0,
+        "out_of_bounds_parts": 0,
+        "non_positive_sizes": 0,
+        "non_finite_rotations": 0,
+        "parse_errors": 0,
+        "missing_dir": False,
+    }
+    if not os.path.isdir(blocks_dir):
+        totals["missing_dir"] = True
+        totals["parse_errors"] = 1
+        return totals
+
+    luau_files: List[str] = []
+    for root, _, files in os.walk(blocks_dir):
+        for fn in sorted(files):
+            if fn.lower().endswith(".luau"):
+                luau_files.append(os.path.join(root, fn))
+    luau_files.sort()
+
+    for path in luau_files:
+        res = _audit_luau_file(path, eps)
+        for k, v in res.items():
+            totals[k] += v
+    return totals
+
+
+# ---------------------------------------------------------------------------
+# CLI & Main Entrypoint
+# ---------------------------------------------------------------------------
+
+class _JsonAwareParser(argparse.ArgumentParser):
+    def __init__(self, *args: Any, json_mode: bool = False, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._json_mode = json_mode
+
+    def error(self, message: str) -> None:
+        if self._json_mode:
+            print(json.dumps({"error": message, "ok": False}))
+        else:
+            sys.stderr.write(f"error: {message}\n")
+        sys.exit(1)
+
+
+def _emit_error(msg: str, json_mode: bool) -> int:
+    if json_mode:
+        print(json.dumps({"error": msg, "ok": False}))
+    else:
+        sys.stderr.write(f"error: {msg}\n")
+    return 1
+
+
+def _preprocess_argv(argv: List[str]) -> Tuple[List[str], Optional[float], Optional[str]]:
+    """Pre-extract --eps so negative values like `--eps -1e-3` don't trip argparse."""
+    out: List[str] = []
+    eps_val: Optional[float] = None
+    eps_err: Optional[str] = None
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--eps":
+            if i + 1 >= len(argv):
+                eps_err = "argument --eps: expected one argument"
+                break
+            raw = argv[i + 1]
+            try:
+                eps_val = float(raw)
+            except ValueError:
+                eps_err = f"argument --eps: invalid float value: {raw!r}"
+                break
+            i += 2
+            continue
+        if tok.startswith("--eps="):
+            raw = tok[len("--eps="):]
+            try:
+                eps_val = float(raw)
+            except ValueError:
+                eps_err = f"argument --eps: invalid float value: {raw!r}"
+                break
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return (out, eps_val, eps_err)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    json_mode = "--json" in raw_argv
+
+    try:
+        cleaned_argv, pre_eps, pre_err = _preprocess_argv(raw_argv)
+        if pre_err is not None:
+            return _emit_error(pre_err, json_mode)
+
+        parser = _JsonAwareParser(
+            description="Pure-Python 3 GLB + Luau 3D Z-Fighting & Geometry Auditor",
+            json_mode=json_mode,
+        )
+        parser.add_argument("--glb-dir", default=".", help="Directory containing .glb files")
+        parser.add_argument("--blocks-dir", default=".", help="Directory containing .luau block presets")
+        parser.add_argument("--eps", type=float, default=1e-3, help="Coplanarity epsilon (default 1e-3)")
+        parser.add_argument("--json", action="store_true", help="Emit JSON output on stdout")
+        parser.add_argument("--strict", action="store_true", help="Exit 1 if any defect or error is found")
+        parser.add_argument("--skip-glb", action="store_true", help="Skip GLB audit")
+        parser.add_argument("--skip-blocks", action="store_true", help="Skip Luau block audit")
+
+        args = parser.parse_args(cleaned_argv)
+        json_mode = bool(args.json)
+        eps = pre_eps if pre_eps is not None else args.eps
+
+        if not math.isfinite(eps) or eps <= 0.0 or eps < MIN_VALID_EPS:
+            return _emit_error(
+                f"invalid --eps value: {eps!r} (must be finite and >= {MIN_VALID_EPS})",
+                json_mode,
+            )
+
+        glb_res: Dict[str, Any] = {
+            "files_checked": 0,
+            "triangles_checked": 0,
+            "zfight_pairs": 0,
+            "degenerate_triangles": 0,
+            "nan_inf_vertices": 0,
+            "non_finite_transforms": 0,
+            "truncated_buffers": 0,
+            "out_of_range_indices": 0,
+            "node_cycles": 0,
+            "hierarchy_expansion_limit": 0,
+            "parse_errors": 0,
+            "missing_dir": False,
+        }
+        blocks_res: Dict[str, Any] = {
+            "files_checked": 0,
+            "presets_checked": 0,
+            "parts_checked": 0,
+            "zfight_pairs": 0,
+            "out_of_bounds_parts": 0,
+            "non_positive_sizes": 0,
+            "non_finite_rotations": 0,
+            "parse_errors": 0,
+            "missing_dir": False,
+        }
+
+        if not args.skip_glb:
+            glb_res = _audit_glb_dir(args.glb_dir, eps)
+        if not args.skip_blocks:
+            blocks_res = _audit_blocks_dir(args.blocks_dir, eps)
+
+        glb_defects = (
+            glb_res["zfight_pairs"]
+            + glb_res["degenerate_triangles"]
+            + glb_res["nan_inf_vertices"]
+            + glb_res["non_finite_transforms"]
+            + glb_res["truncated_buffers"]
+            + glb_res["out_of_range_indices"]
+            + glb_res["node_cycles"]
+            + glb_res["hierarchy_expansion_limit"]
+            + glb_res["parse_errors"]
+        )
+        block_defects = (
+            blocks_res["zfight_pairs"]
+            + blocks_res["out_of_bounds_parts"]
+            + blocks_res["non_positive_sizes"]
+            + blocks_res["non_finite_rotations"]
+            + blocks_res["parse_errors"]
+        )
+        total_defects = glb_defects + block_defects
+
+        report = {
+            "eps": eps,
+            "glb": glb_res,
+            "blocks": blocks_res,
+            "zfight_pairs": glb_res["zfight_pairs"] + blocks_res["zfight_pairs"],
+            "degenerate_triangles": glb_res["degenerate_triangles"],
+            "nan_inf_vertices": glb_res["nan_inf_vertices"],
+            "non_finite_transforms": glb_res["non_finite_transforms"],
+            "truncated_buffers": glb_res["truncated_buffers"],
+            "out_of_range_indices": glb_res["out_of_range_indices"],
+            "node_cycles": glb_res["node_cycles"],
+            "hierarchy_expansion_limit": glb_res["hierarchy_expansion_limit"],
+            "out_of_bounds_parts": blocks_res["out_of_bounds_parts"],
+            "non_positive_sizes": blocks_res["non_positive_sizes"],
+            "non_finite_rotations": blocks_res["non_finite_rotations"],
+            "parse_errors": glb_res["parse_errors"] + blocks_res["parse_errors"],
+            "total_defects": total_defects,
+            "ok": total_defects == 0,
+        }
+
+        if json_mode:
+            print(json.dumps(report))
+        else:
+            print(
+                f"GLB: {glb_res['files_checked']} files, {glb_res['triangles_checked']} tris, "
+                f"zfight={glb_res['zfight_pairs']}, degen={glb_res['degenerate_triangles']}, "
+                f"nan_inf={glb_res['nan_inf_vertices']}, nf_xform={glb_res['non_finite_transforms']}, "
+                f"trunc={glb_res['truncated_buffers']}, oor_idx={glb_res['out_of_range_indices']}, "
+                f"cycles={glb_res['node_cycles']}, hier_lim={glb_res['hierarchy_expansion_limit']}, "
+                f"err={glb_res['parse_errors']}"
+            )
+            print(
+                f"Blocks: {blocks_res['files_checked']} files, {blocks_res['presets_checked']} presets, "
+                f"{blocks_res['parts_checked']} parts, zfight={blocks_res['zfight_pairs']}, "
+                f"oob={blocks_res['out_of_bounds_parts']}, nonpos={blocks_res['non_positive_sizes']}, "
+                f"nf_rot={blocks_res['non_finite_rotations']}, err={blocks_res['parse_errors']}"
+            )
+            print(f"Total defects: {total_defects} ({'OK' if total_defects == 0 else 'FAIL'})")
+
+        if args.strict and total_defects > 0:
+            return 1
+        return 0
+    except SystemExit as se:
+        code = se.code
+        return int(code) if isinstance(code, int) else 1
+    except Exception as exc:
+        return _emit_error(f"{type(exc).__name__}: {exc}", json_mode)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
