@@ -1398,3 +1398,703 @@ class _LuauParser:
 
     def _skip_type(self):
         """Skip a Luau type expression (unions, intersections, tables, generics, funcs, optional)."""
+        while True:
+            self._skip_simple_type()
+            if self.match_op("?"):
+                pass
+            if self.match_op("|") or self.match_op("&"):
+                continue
+            break
+
+    def _skip_simple_type(self):
+        t = self.peek()
+        if t[0] == "OP" and t[1] == "{":
+            self._skip_balanced("{", "}")
+        elif t[0] == "OP" and t[1] == "(":
+            self._skip_balanced("(", ")")
+            if self.match_op("->"):
+                self._skip_type()
+        elif t[0] == "OP" and t[1] == "<":
+            self._skip_balanced("<", ">")
+            if self.peek()[0] == "OP" and self.peek()[1] == "(":
+                self._skip_balanced("(", ")")
+                if self.match_op("->"):
+                    self._skip_type()
+        elif t[0] == "ID" and t[1] == "typeof":
+            self.next()
+            if self.peek()[0] == "OP" and self.peek()[1] == "(":
+                self._skip_balanced("(", ")")
+            while self.match_op("."):
+                if self.peek()[0] == "ID":
+                    self.next()
+            if self.peek()[0] == "OP" and self.peek()[1] == "<":
+                self._skip_balanced("<", ">")
+        elif t[0] in ("ID", "STR") or (t[0] == "KW" and t[1] in ("nil", "true", "false")):
+            self.next()
+            while self.match_op("."):
+                if self.peek()[0] == "ID":
+                    self.next()
+            if self.peek()[0] == "OP" and self.peek()[1] == "<":
+                self._skip_balanced("<", ">")
+        elif t[0] == "OP" and t[1] == "...":
+            self.next()
+            if self.peek()[0] in ("ID", "OP"):
+                self._skip_simple_type()
+        if self.match_op("?"):
+            pass
+
+    def _skip_type_alias(self):
+        """Skip `type Name<T> = ...`."""
+        if self.peek()[0] == "ID":
+            self.next()
+        if self.peek()[0] == "OP" and self.peek()[1] == "<":
+            self._skip_balanced("<", ">")
+        if self.match_op("="):
+            self._skip_type()
+
+    def parse(self):
+        stmts = self.parse_block(stop_kws=set())
+        return stmts
+
+    def parse_block(self, stop_kws):
+        stmts = []
+        while True:
+            t = self.peek()
+            if t[0] == "EOF":
+                break
+            if t[0] == "KW" and t[1] in stop_kws:
+                break
+            if self.match_op(";"):
+                continue
+            stmts.append(self.parse_stmt())
+            self.match_op(";")
+        return stmts
+
+    def parse_stmt(self):
+        t = self.peek()
+        # Luau type / export type declarations
+        if t[0] == "ID" and t[1] == "export" and self.peek(1)[0] == "ID" and self.peek(1)[1] == "type":
+            self.next(); self.next()
+            self._skip_type_alias()
+            return ("nop",)
+        if t[0] == "ID" and t[1] == "type" and self.peek(1)[0] == "ID":
+            # Distinguish `type Name = ...` from `type(x)` call
+            p2 = self.peek(2)
+            if p2[0] == "OP" and p2[1] in ("=", "<"):
+                self.next()
+                self._skip_type_alias()
+                return ("nop",)
+
+        if self.match_kw("return"):
+            if self.peek()[0] == "EOF" or (self.peek()[0] == "KW" and self.peek()[1] in ("end", "else", "elseif", "until")) or self.peek()[1] == ";":
+                return ("return", [])
+            return ("return", self.parse_expr_list())
+
+        if self.match_kw("break"):
+            return ("break",)
+        if self.match_kw("continue"):
+            return ("continue",)
+        if self.match_kw("do"):
+            body = self.parse_block({"end"})
+            self.expect_kw("end")
+            return ("do", body)
+        if self.match_kw("while"):
+            cond = self.parse_expr()
+            self.expect_kw("do")
+            body = self.parse_block({"end"})
+            self.expect_kw("end")
+            return ("while", cond, body)
+        if self.match_kw("repeat"):
+            body = self.parse_block({"until"})
+            self.expect_kw("until")
+            cond = self.parse_expr()
+            return ("repeat", body, cond)
+        if self.match_kw("if"):
+            branches = []
+            cond = self.parse_expr()
+            self.expect_kw("then")
+            body = self.parse_block({"elseif", "else", "end"})
+            branches.append((cond, body))
+            while self.match_kw("elseif"):
+                cond = self.parse_expr()
+                self.expect_kw("then")
+                body = self.parse_block({"elseif", "else", "end"})
+                branches.append((cond, body))
+            else_body = None
+            if self.match_kw("else"):
+                else_body = self.parse_block({"end"})
+            self.expect_kw("end")
+            return ("if", branches, else_body)
+        if self.match_kw("for"):
+            first = self.next()
+            if first[0] != "ID":
+                raise _LuauError(f"Expected identifier in for loop at line {first[2]}")
+            if self.match_op(":"):
+                self._skip_type()
+            if self.match_op("="):
+                start = self.parse_expr()
+                self.expect_op(",")
+                stop = self.parse_expr()
+                step = self.parse_expr() if self.match_op(",") else None
+                self.expect_kw("do")
+                body = self.parse_block({"end"})
+                self.expect_kw("end")
+                return ("for_num", first[1], start, stop, step, body)
+            names = [first[1]]
+            while self.match_op(","):
+                nt = self.next()
+                names.append(nt[1])
+                if self.match_op(":"):
+                    self._skip_type()
+            self.expect_kw("in")
+            iters = self.parse_expr_list()
+            self.expect_kw("do")
+            body = self.parse_block({"end"})
+            self.expect_kw("end")
+            return ("for_in", names, iters, body)
+        if self.match_kw("function"):
+            name_tok = self.next()
+            if name_tok[0] != "ID":
+                raise _LuauError(f"Expected function name at line {name_tok[2]}")
+            parts = [name_tok[1]]
+            while self.match_op("."):
+                parts.append(self.next()[1])
+            is_method = False
+            if self.match_op(":"):
+                is_method = True
+                parts.append(self.next()[1])
+            func_node = self.parse_func_body(is_method=is_method)
+            return ("func_def", parts, func_node)
+        if self.match_kw("local"):
+            if self.match_kw("function"):
+                name_tok = self.next()
+                func_node = self.parse_func_body()
+                return ("local_func", name_tok[1], func_node)
+            if (
+                self.peek()[0] == "ID" and self.peek()[1] == "type"
+                and self.peek(1)[0] == "ID"
+                and self.peek(2)[0] == "OP" and self.peek(2)[1] in ("=", "<")
+            ):
+                self.next()
+                self._skip_type_alias()
+                return ("nop",)
+            names = []
+            while True:
+                nt = self.next()
+                if nt[0] != "ID":
+                    raise _LuauError(f"Expected local var name at line {nt[2]}")
+                names.append(nt[1])
+                if self.match_op(":"):
+                    self._skip_type()
+                if not self.match_op(","):
+                    break
+            exprs = self.parse_expr_list() if self.match_op("=") else []
+            return ("local", names, exprs)
+
+        # Assignment or function call
+        expr = self.parse_suffixed_expr()
+        if self.peek()[0] == "OP" and self.peek()[1] in (",", "="):
+            targets = [expr]
+            while self.match_op(","):
+                targets.append(self.parse_suffixed_expr())
+            self.expect_op("=")
+            vals = self.parse_expr_list()
+            return ("assign", targets, vals)
+        comp = self.peek()
+        if comp[0] == "OP" and comp[1] in ("+=", "-=", "*=", "/=", "//=", "%=", "^=", "..="):
+            op = self.next()[1][:-1]
+            val = self.parse_expr()
+            return ("assign", [expr], [("bin", op, expr, val)])
+        return ("expr_stmt", expr)
+
+    def parse_func_body(self, is_method=False):
+        if self.peek()[0] == "OP" and self.peek()[1] == "<":
+            self._skip_balanced("<", ">")
+        self.expect_op("(")
+        params = ["self"] if is_method else []
+        has_vararg = False
+        while not (self.peek()[0] == "OP" and self.peek()[1] == ")"):
+            if self.match_op("..."):
+                has_vararg = True
+                if self.match_op(":"):
+                    self._skip_type()
+                break
+            nt = self.next()
+            params.append(nt[1])
+            if self.match_op(":"):
+                self._skip_type()
+            if not self.match_op(","):
+                break
+        self.expect_op(")")
+        if self.match_op(":"):
+            self._skip_type()
+        body = self.parse_block({"end"})
+        self.expect_kw("end")
+        return ("func", params, has_vararg, body)
+
+    def parse_expr_list(self):
+        out = [self.parse_expr()]
+        while self.match_op(","):
+            out.append(self.parse_expr())
+        return out
+
+    def parse_expr(self):
+        return self.parse_or()
+
+    def parse_or(self):
+        left = self.parse_and()
+        while self.match_kw("or"):
+            left = ("bin", "or", left, self.parse_and())
+        return left
+
+    def parse_and(self):
+        left = self.parse_cmp()
+        while self.match_kw("and"):
+            left = ("bin", "and", left, self.parse_cmp())
+        return left
+
+    def parse_cmp(self):
+        left = self.parse_concat()
+        while self.peek()[0] == "OP" and self.peek()[1] in ("<", ">", "<=", ">=", "~=", "=="):
+            op = self.next()[1]
+            left = ("bin", op, left, self.parse_concat())
+        return left
+
+    def parse_concat(self):
+        left = self.parse_add()
+        if self.match_op(".."):
+            left = ("bin", "..", left, self.parse_concat())
+        return left
+
+    def parse_add(self):
+        left = self.parse_mul()
+        while self.peek()[0] == "OP" and self.peek()[1] in ("+", "-"):
+            op = self.next()[1]
+            left = ("bin", op, left, self.parse_mul())
+        return left
+
+    def parse_mul(self):
+        left = self.parse_unary()
+        while self.peek()[0] == "OP" and self.peek()[1] in ("*", "/", "//", "%"):
+            op = self.next()[1]
+            left = ("bin", op, left, self.parse_unary())
+        return left
+
+    def parse_unary(self):
+        if self.match_op("-"):
+            return ("un", "-", self.parse_unary())
+        if self.match_kw("not"):
+            return ("un", "not", self.parse_unary())
+        if self.match_op("#"):
+            return ("un", "#", self.parse_unary())
+        return self.parse_pow()
+
+    def parse_pow(self):
+        base = self.parse_cast()
+        if self.match_op("^"):
+            return ("bin", "^", base, self.parse_unary())
+        return base
+
+    def parse_cast(self):
+        expr = self.parse_simple_expr()
+        while self.match_op("::"):
+            self._skip_type()
+        return expr
+
+    def parse_simple_expr(self):
+        t = self.peek()
+        if t[0] == "NUM":
+            self.next()
+            return ("lit", t[1])
+        if t[0] == "STR":
+            self.next()
+            return ("lit", t[1])
+        if t[0] == "KW":
+            if t[1] == "nil":
+                self.next(); return ("lit", None)
+            if t[1] == "true":
+                self.next(); return ("lit", True)
+            if t[1] == "false":
+                self.next(); return ("lit", False)
+            if t[1] == "function":
+                self.next(); return self.parse_func_body()
+            if t[1] == "if":
+                self.next()
+                branches = []
+                cond = self.parse_expr()
+                self.expect_kw("then")
+                val = self.parse_expr()
+                branches.append((cond, val))
+                while self.match_kw("elseif"):
+                    cond = self.parse_expr()
+                    self.expect_kw("then")
+                    val = self.parse_expr()
+                    branches.append((cond, val))
+                self.expect_kw("else")
+                else_val = self.parse_expr()
+                return ("if_expr", branches, else_val)
+        if t[0] == "OP" and t[1] == "...":
+            self.next()
+            return ("vararg",)
+        if t[0] == "OP" and t[1] == "{":
+            return self.parse_table()
+        return self.parse_suffixed_expr()
+
+    def parse_table(self):
+        self.expect_op("{")
+        fields = []
+        while not (self.peek()[0] == "OP" and self.peek()[1] == "}"):
+            if self.match_op("["):
+                k = self.parse_expr()
+                self.expect_op("]")
+                self.expect_op("=")
+                v = self.parse_expr()
+                fields.append((k, v))
+            elif self.peek()[0] == "ID" and self.peek(1)[0] == "OP" and self.peek(1)[1] == "=":
+                k = self.next()[1]
+                self.next()  # =
+                v = self.parse_expr()
+                fields.append((("lit", k), v))
+            else:
+                v = self.parse_expr()
+                fields.append((None, v))
+            if not (self.match_op(",") or self.match_op(";")):
+                break
+        self.expect_op("}")
+        return ("table", fields)
+
+    def parse_suffixed_expr(self):
+        t = self.peek()
+        if t[0] == "OP" and t[1] == "(":
+            self.next()
+            expr = self.parse_expr()
+            self.expect_op(")")
+        elif t[0] == "ID":
+            self.next()
+            expr = ("var", t[1])
+        else:
+            raise _LuauError(f"Unexpected token {t[1]!r} at line {t[2]}")
+
+        while True:
+            nt = self.peek()
+            if nt[0] == "OP" and nt[1] == ".":
+                self.next()
+                field = self.next()[1]
+                expr = ("index", expr, ("lit", field))
+            elif nt[0] == "OP" and nt[1] == "[":
+                self.next()
+                key = self.parse_expr()
+                self.expect_op("]")
+                expr = ("index", expr, key)
+            elif nt[0] == "OP" and nt[1] == ":":
+                self.next()
+                mname = self.next()[1]
+                args = self._parse_call_args()
+                expr = ("method_call", expr, mname, args)
+            elif nt[0] == "OP" and nt[1] in ("(", "{"):
+                args = self._parse_call_args()
+                expr = ("call", expr, args)
+            elif nt[0] == "STR":
+                self.next()
+                expr = ("call", expr, [("lit", nt[1])])
+            else:
+                break
+        return expr
+
+    def _parse_call_args(self):
+        t = self.peek()
+        if t[0] == "OP" and t[1] == "(":
+            self.next()
+            if self.peek()[0] == "OP" and self.peek()[1] == ")":
+                self.next()
+                return []
+            args = self.parse_expr_list()
+            self.expect_op(")")
+            return args
+        if t[0] == "OP" and t[1] == "{":
+            return [self.parse_table()]
+        if t[0] == "STR":
+            self.next()
+            return [("lit", t[1])]
+        raise _LuauError(f"Expected call arguments at line {t[2]}")
+
+
+class _LuauInterp:
+    def __init__(self, max_steps=500000):
+        self.steps = 0
+        self.max_steps = max_steps
+        self.globals = _Env()
+        self._init_builtins()
+
+    def _tick(self):
+        self.steps += 1
+        if self.steps > self.max_steps:
+            raise _LuauError("Execution step limit exceeded")
+
+    @staticmethod
+    def _first(v):
+        if isinstance(v, _Multi):
+            return v.vals[0] if v.vals else None
+        return v
+
+    @staticmethod
+    def _to_list(vals):
+        out = []
+        n = len(vals)
+        for i, v in enumerate(vals):
+            if isinstance(v, _Multi):
+                if i == n - 1:
+                    out.extend(v.vals)
+                else:
+                    out.append(v.vals[0] if v.vals else None)
+            else:
+                out.append(v)
+        return out
+
+    @staticmethod
+    def _truthy(v):
+        return v is not None and v is not False
+
+    @staticmethod
+    def _safe_div(a, b):
+        if b == 0:
+            if a == 0 or math.isnan(a):
+                return float("nan")
+            return float("inf") if a > 0 else float("-inf")
+        return a / b
+
+    @staticmethod
+    def _safe_pow(a, b):
+        try:
+            x = float(a)
+            y = float(b)
+        except (TypeError, ValueError, OverflowError):
+            return float("nan")
+        if math.isnan(x) or math.isnan(y):
+            return float("nan")
+        if x == 0.0 and y < 0.0:
+            return float("inf")
+        if x < 0.0 and math.isfinite(y) and y != math.floor(y):
+            return float("nan")
+        try:
+            res = x ** y
+        except ZeroDivisionError:
+            return float("inf") if x >= 0.0 else float("-inf")
+        except OverflowError:
+            return float("inf") if (x >= 0.0 or (math.isfinite(y) and int(y) % 2 == 0)) else float("-inf")
+        except ValueError:
+            return float("nan")
+        if isinstance(res, complex):
+            return float("nan")
+        return float(res)
+
+    @staticmethod
+    def _safe_idiv(a, b):
+        try:
+            a = float(a)
+            b = float(b)
+            if not math.isfinite(a) or not math.isfinite(b):
+                return float("nan")
+            if b == 0.0:
+                return float("nan") if a == 0.0 else (float("inf") if a > 0.0 else float("-inf"))
+            q = a / b
+            if not math.isfinite(q):
+                return float("nan")
+            return float(math.floor(q))
+        except (ValueError, OverflowError, ZeroDivisionError):
+            return float("nan")
+
+    def _init_builtins(self):
+        g = self.globals
+
+        def _ipairs(t):
+            def _iter(tbl, i):
+                ni = int(i) + 1
+                v = tbl.get(ni) if isinstance(tbl, _LuaTable) else None
+                if v is None:
+                    return None
+                return _Multi([float(ni), v])
+            return _Multi([_iter, t, 0.0])
+
+        def _pairs(t):
+            items = list(t.raw_items()) if isinstance(t, _LuaTable) else []
+            state = [0]
+            def _iter(tbl, _k):
+                idx = state[0]
+                if idx >= len(items):
+                    return None
+                state[0] = idx + 1
+                return _Multi([items[idx][0], items[idx][1]])
+            return _Multi([_iter, t, None])
+
+        tbl_lib = _LuaTable()
+        def _t_insert(t, *args):
+            if not isinstance(t, _LuaTable) or not args:
+                return None
+            n = t.length()
+            if len(args) == 1:
+                t.set(n + 1, args[0])
+            else:
+                pos = int(args[0])
+                val = args[1]
+                for k in range(n, pos - 1, -1):
+                    t.set(k + 1, t.get(k))
+                t.set(pos, val)
+            return None
+
+        def _t_remove(t, pos=None):
+            if not isinstance(t, _LuaTable):
+                return None
+            n = t.length()
+            if n == 0:
+                return None
+            p = n if pos is None else int(pos)
+            val = t.get(p)
+            for k in range(p, n):
+                t.set(k, t.get(k + 1))
+            t.set(n, None)
+            return val
+
+        def _t_concat(t, sep="", i=1, j=None):
+            if not isinstance(t, _LuaTable):
+                return ""
+            end = t.length() if j is None else int(j)
+            return str(sep).join(str(t.get(k)) for k in range(int(i), end + 1))
+
+        def _t_clone(t):
+            nt = _LuaTable()
+            if isinstance(t, _LuaTable):
+                nt.d = dict(t.d)
+            return nt
+
+        tbl_lib.set("insert", _t_insert)
+        tbl_lib.set("remove", _t_remove)
+        tbl_lib.set("concat", _t_concat)
+        tbl_lib.set("clone", _t_clone)
+        tbl_lib.set("unpack", lambda t, i=1, j=None: _Multi([
+            t.get(k) for k in range(int(i), (t.length() if j is None else int(j)) + 1)
+        ]) if isinstance(t, _LuaTable) else None)
+
+        str_lib = _LuaTable()
+        def _s_find(s, pat, init=1, plain=False):
+            ss = str(s)
+            pp = str(pat)
+            st = max(0, int(init) - 1) if init is not None else 0
+            idx = ss.find(pp, st)
+            if idx == -1:
+                return None
+            return _Multi([float(idx + 1), float(idx + len(pp))])
+
+        str_lib.set("find", _s_find)
+        str_lib.set("sub", lambda s, i, j=None: str(s)[(int(i) - 1 if int(i) > 0 else int(i)):(None if j is None else (int(j) if int(j) >= 0 else len(str(s)) + int(j) + 1))])
+        str_lib.set("len", lambda s: float(len(str(s))))
+        str_lib.set("lower", lambda s: str(s).lower())
+        str_lib.set("upper", lambda s: str(s).upper())
+        str_lib.set("format", lambda fmt, *a: str(fmt) % tuple(a))
+
+        math_lib = _LuaTable()
+        def _safe_float(v):
+            try:
+                return float(v)
+            except (TypeError, ValueError, OverflowError):
+                return float("nan")
+        def _safe_sqrt(x):
+            x = _safe_float(x)
+            if x < 0.0 or math.isnan(x):
+                return float("nan")
+            try:
+                return math.sqrt(x)
+            except (ValueError, OverflowError):
+                return float("nan")
+        def _safe_log(x, base=None):
+            x = _safe_float(x)
+            if x < 0.0 or math.isnan(x):
+                return float("nan")
+            if x == 0.0:
+                if base is None:
+                    return float("-inf")
+                b = _safe_float(base)
+                if math.isnan(b) or b <= 0.0 or b == 1.0:
+                    return float("nan")
+                return float("-inf") if b > 1.0 else float("inf")
+            if base is None:
+                try:
+                    return math.log(x)
+                except (ValueError, ZeroDivisionError, OverflowError):
+                    return float("nan")
+            b = _safe_float(base)
+            if math.isnan(b) or b <= 0.0:
+                return float("nan")
+            if b == 1.0:
+                if x == 1.0:
+                    return float("nan")
+                return float("inf") if x > 1.0 else float("-inf")
+            try:
+                return math.log(x, b)
+            except (ValueError, ZeroDivisionError, OverflowError):
+                return float("nan")
+        def _safe_log10(x):
+            x = _safe_float(x)
+            if x < 0.0 or math.isnan(x):
+                return float("nan")
+            if x == 0.0:
+                return float("-inf")
+            try:
+                return math.log10(x)
+            except (ValueError, OverflowError):
+                return float("nan")
+        def _safe_asin(x):
+            x = _safe_float(x)
+            if math.isnan(x) or abs(x) > 1.0:
+                return float("nan")
+            try:
+                return math.asin(x)
+            except (ValueError, OverflowError):
+                return float("nan")
+        def _safe_acos(x):
+            x = _safe_float(x)
+            if math.isnan(x) or abs(x) > 1.0:
+                return float("nan")
+            try:
+                return math.acos(x)
+            except (ValueError, OverflowError):
+                return float("nan")
+        def _safe_exp(x):
+            x = _safe_float(x)
+            if math.isnan(x):
+                return float("nan")
+            if x >= 709.78:
+                return float("inf")
+            try:
+                return math.exp(x)
+            except OverflowError:
+                return float("inf")
+            except ValueError:
+                return float("nan")
+        def _safe_fmod(x, y):
+            a = _safe_float(x)
+            b = _safe_float(y)
+            if math.isnan(a) or math.isnan(b) or b == 0.0 or math.isinf(a):
+                return float("nan")
+            try:
+                return math.fmod(a, b)
+            except (ValueError, ZeroDivisionError):
+                return float("nan")
+
+        math_lib.set("abs", lambda x: abs(_safe_float(x)))
+        math_lib.set("sqrt", _safe_sqrt)
+        math_lib.set("log", _safe_log)
+        math_lib.set("log10", _safe_log10)
+        math_lib.set("asin", _safe_asin)
+        math_lib.set("acos", _safe_acos)
+        math_lib.set("atan", lambda x: math.atan(_safe_float(x)))
+        math_lib.set("atan2", lambda y, x: math.atan2(_safe_float(y), _safe_float(x)))
+        math_lib.set("sin", lambda x: (lambda v: math.sin(v) if math.isfinite(v) else float("nan"))(_safe_float(x)))
+        math_lib.set("cos", lambda x: (lambda v: math.cos(v) if math.isfinite(v) else float("nan"))(_safe_float(x)))
+        math_lib.set("tan", lambda x: (lambda v: math.tan(v) if math.isfinite(v) else float("nan"))(_safe_float(x)))
+        math_lib.set("deg", lambda x: math.degrees(_safe_float(x)))
+        math_lib.set("rad", lambda x: math.radians(_safe_float(x)))
+        math_lib.set("floor", lambda x: float(math.floor(_safe_float(x))) if math.isfinite(_safe_float(x)) else _safe_float(x))
+        math_lib.set("ceil", lambda x: float(math.ceil(_safe_float(x))) if math.isfinite(_safe_float(x)) else _safe_float(x))
+        math_lib.set("exp", _safe_exp)
+        math_lib.set("fmod", _safe_fmod)
