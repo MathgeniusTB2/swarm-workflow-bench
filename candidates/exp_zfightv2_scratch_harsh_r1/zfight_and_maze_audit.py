@@ -1198,3 +1198,602 @@ def _audit_glb_file(path: str, eps: float) -> Dict[str, Any]:
         "hierarchy_expansion_limit": 0,
         "parse_errors": 0,
     }
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        stats["parse_errors"] += 1
+        return stats
+
+    if len(data) < 12:
+        stats["truncated_buffers"] += 1
+        return stats
+
+    magic, version, total_len = struct.unpack_from("<4sII", data, 0)
+    if magic != GLB_MAGIC or version != GLB_VERSION:
+        stats["parse_errors"] += 1
+        return stats
+    if total_len > len(data):
+        stats["truncated_buffers"] += 1
+        return stats
+
+    offset = 12
+    json_bytes: Optional[bytes] = None
+    bin_bytes = b""
+    while offset < total_len:
+        if offset + 8 > total_len:
+            stats["truncated_buffers"] += 1
+            return stats
+        clen, ctype = struct.unpack_from("<II", data, offset)
+        offset += 8
+        if offset + clen > total_len:
+            stats["truncated_buffers"] += 1
+            return stats
+        chunk = data[offset:offset + clen]
+        offset += clen
+        if ctype == CHUNK_JSON:
+            json_bytes = chunk
+        elif ctype == CHUNK_BIN:
+            bin_bytes = chunk
+
+    if json_bytes is None:
+        stats["parse_errors"] += 1
+        return stats
+
+    try:
+        gltf = json.loads(json_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        stats["parse_errors"] += 1
+        return stats
+
+    if not isinstance(gltf, dict):
+        stats["parse_errors"] += 1
+        return stats
+
+    # Validate top-level container types
+    for key in ("nodes", "meshes", "accessors", "bufferViews", "scenes", "buffers"):
+        if key in gltf and not isinstance(gltf[key], list):
+            stats["parse_errors"] += 1
+            return stats
+
+    nodes = gltf.get("nodes") or []
+    meshes = gltf.get("meshes") or []
+    scenes = gltf.get("scenes")
+
+    # Pre-parse mesh primitives
+    parsed_meshes: Dict[int, List[Tuple[List[Tuple[float, float, float]], Sequence[int]]]] = {}
+    for m_idx, mesh in enumerate(meshes):
+        if not isinstance(mesh, dict):
+            stats["parse_errors"] += 1
+            continue
+        prims = mesh.get("primitives")
+        if prims is None:
+            continue
+        if not isinstance(prims, list):
+            stats["parse_errors"] += 1
+            continue
+        prim_list: List[Tuple[List[Tuple[float, float, float]], Sequence[int]]] = []
+        for prim in prims:
+            if not isinstance(prim, dict):
+                stats["parse_errors"] += 1
+                continue
+            mode = prim.get("mode", 4)
+            if not _is_strict_int(mode):
+                stats["parse_errors"] += 1
+                continue
+            if mode != 4:
+                continue
+            attrs = prim.get("attributes")
+            if not isinstance(attrs, dict) or "POSITION" not in attrs:
+                continue
+            positions = _read_positions(gltf, bin_bytes, attrs["POSITION"], stats)
+            if positions is None:
+                continue
+            if "indices" in prim:
+                indices = _read_indices(gltf, bin_bytes, prim["indices"], stats)
+                if indices is None:
+                    continue
+            else:
+                indices = range(len(positions))
+            prim_list.append((positions, indices))
+        parsed_meshes[m_idx] = prim_list
+
+    # Pure cycle detection across ALL nodes (even when scenes is absent or [])
+    n_nodes = len(nodes)
+    if n_nodes > 0:
+        color = [0] * n_nodes  # 0=unvisited, 1=visiting, 2=done
+        for root in range(n_nodes):
+            if color[root] != 0:
+                continue
+            stack: List[Tuple[int, int]] = [(root, 0)]
+            color[root] = 1
+            while stack:
+                u, ci = stack[-1]
+                node = nodes[u]
+                if not isinstance(node, dict):
+                    stats["parse_errors"] += 1
+                    color[u] = 2
+                    stack.pop()
+                    continue
+                children = node.get("children")
+                if children is None:
+                    color[u] = 2
+                    stack.pop()
+                    continue
+                if not isinstance(children, list):
+                    stats["parse_errors"] += 1
+                    color[u] = 2
+                    stack.pop()
+                    continue
+                if ci < len(children):
+                    stack[-1] = (u, ci + 1)
+                    ch = children[ci]
+                    if not _is_strict_int(ch) or ch < 0 or ch >= n_nodes:
+                        stats["parse_errors"] += 1
+                        continue
+                    if color[ch] == 1:
+                        stats["node_cycles"] += 1
+                    elif color[ch] == 0:
+                        color[ch] = 1
+                        stack.append((ch, 0))
+                else:
+                    color[u] = 2
+                    stack.pop()
+
+    # Determine scenes to audit independently
+    scene_roots_list: List[List[int]] = []
+    if isinstance(scenes, list) and len(scenes) > 0:
+        for sc in scenes:
+            if not isinstance(sc, dict):
+                stats["parse_errors"] += 1
+                continue
+            sc_nodes = sc.get("nodes")
+            if sc_nodes is None:
+                continue
+            if not isinstance(sc_nodes, list):
+                stats["parse_errors"] += 1
+                continue
+            roots = []
+            for r in sc_nodes:
+                if _is_strict_int(r) and 0 <= r < n_nodes:
+                    roots.append(r)
+                else:
+                    stats["parse_errors"] += 1
+            scene_roots_list.append(roots)
+    elif n_nodes > 0 and scenes is None:
+        # No scenes array: audit root nodes (nodes not referenced as children)
+        child_set = set()
+        for nd in nodes:
+            if isinstance(nd, dict) and isinstance(nd.get("children"), list):
+                for ch in nd["children"]:
+                    if _is_strict_int(ch):
+                        child_set.add(ch)
+        roots = [i for i in range(n_nodes) if i not in child_set]
+        if roots:
+            scene_roots_list.append(roots)
+    elif n_nodes == 0 and parsed_meshes:
+        # No nodes at all: audit meshes directly using CLI eps
+        seen_raw_nan = set()
+        tris: List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float], float, float, float, float, float, float]] = []
+        for m_idx, prim_list in parsed_meshes.items():
+            for p_idx, (positions, indices) in enumerate(prim_list):
+                nv = len(positions)
+                finite_mask = [
+                    math.isfinite(p[0]) and math.isfinite(p[1]) and math.isfinite(p[2])
+                    for p in positions
+                ]
+                for vi, ok in enumerate(finite_mask):
+                    if not ok:
+                        key = (m_idx, p_idx, vi)
+                        if key not in seen_raw_nan:
+                            seen_raw_nan.add(key)
+                            stats["nan_inf_vertices"] += 1
+                ni = len(indices)
+                for k in range(0, ni - 2, 3):
+                    i0, i1, i2 = indices[k], indices[k + 1], indices[k + 2]
+                    if i0 >= nv or i1 >= nv or i2 >= nv or i0 < 0 or i1 < 0 or i2 < 0:
+                        stats["out_of_range_indices"] += 1
+                        continue
+                    stats["triangles_checked"] += 1
+                    if not (finite_mask[i0] and finite_mask[i1] and finite_mask[i2]):
+                        continue
+                    v0, v1, v2 = positions[i0], positions[i1], positions[i2]
+                    nx, ny, nz, area = _safe_triangle_normal_and_area(v0, v1, v2)
+                    if area <= DEGEN_AREA_EPS:
+                        stats["degenerate_triangles"] += 1
+                        continue
+                    x0, y0, z0 = v0
+                    x1, y1, z1 = v1
+                    x2, y2, z2 = v2
+                    tris.append((
+                        v0, v1, v2, (nx, ny, nz),
+                        min(x0, x1, x2), max(x0, x1, x2),
+                        min(y0, y1, y2), max(y0, y1, y2),
+                        min(z0, z1, z2), max(z0, z1, z2),
+                    ))
+        if len(tris) >= 2:
+            stats["zfight_pairs"] += _detect_zfight_in_scene(tris, eps)
+        return stats
+
+    # Traverse each scene independently
+    # Track raw NaN/Inf vertices per (mesh_idx, prim_idx, v_idx) once (not inflated by instancing)
+    seen_raw_nan = set()
+    # Pre-check raw NaN/Inf vertices in referenced meshes
+    raw_finite_cache: Dict[Tuple[int, int], List[bool]] = {}
+    for m_idx, prim_list in parsed_meshes.items():
+        for p_idx, (positions, _) in enumerate(prim_list):
+            fmask = [
+                math.isfinite(p[0]) and math.isfinite(p[1]) and math.isfinite(p[2])
+                for p in positions
+            ]
+            raw_finite_cache[(m_idx, p_idx)] = fmask
+
+    for roots in scene_roots_list:
+        visits = 0
+        hit_limit = False
+        scene_tris: List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float], float, float, float, float, float, float]] = []
+
+        # Iterative DFS with active path set to prevent infinite loops on cyclic nodes
+        stack: List[Tuple[int, Tuple[float, ...], Tuple[int, ...]]] = []
+        for r in reversed(roots):
+            stack.append((r, IDENTITY_MAT, (r,)))
+
+        while stack:
+            visits += 1
+            if visits > MAX_HIERARCHY_VISITS:
+                stats["hierarchy_expansion_limit"] += 1
+                hit_limit = True
+                break
+            u, parent_mat, path = stack.pop()
+            node = nodes[u]
+            if not isinstance(node, dict):
+                continue
+            local_mat, ok_mat = _node_local_matrix(node)
+            if not ok_mat:
+                stats["parse_errors"] += 1
+                continue
+            try:
+                if _is_identity_mat(parent_mat):
+                    world_mat = local_mat
+                elif _is_identity_mat(local_mat):
+                    world_mat = parent_mat
+                else:
+                    world_mat = _mat4_mul(parent_mat, local_mat)
+            except OverflowError:
+                stats["non_finite_transforms"] += 1
+                continue
+
+            world_finite = _mat_is_finite(world_mat)
+            if not world_finite:
+                stats["non_finite_transforms"] += 1
+
+            mesh_idx = node.get("mesh")
+            if mesh_idx is not None:
+                if not _is_strict_int(mesh_idx) or mesh_idx not in parsed_meshes:
+                    if not _is_strict_int(mesh_idx) or mesh_idx < 0 or mesh_idx >= len(meshes):
+                        stats["parse_errors"] += 1
+                else:
+                    is_id = _is_identity_mat(world_mat)
+                    for p_idx, (positions, indices) in enumerate(parsed_meshes[mesh_idx]):
+                        nv = len(positions)
+                        fmask = raw_finite_cache[(mesh_idx, p_idx)]
+                        # Count raw non-finite vertices
+                        for vi, vok in enumerate(fmask):
+                            if not vok:
+                                rk = (mesh_idx, p_idx, vi)
+                                if rk not in seen_raw_nan:
+                                    seen_raw_nan.add(rk)
+                                    stats["nan_inf_vertices"] += 1
+                        if not world_finite:
+                            # Count triangles as checked, skip Z-fight
+                            stats["triangles_checked"] += len(indices) // 3
+                            continue
+
+                        if is_id:
+                            tpos = positions
+                            tfinite = fmask
+                        else:
+                            tpos = [_transform_point(world_mat, p[0], p[1], p[2]) for p in positions]
+                            tfinite = [
+                                math.isfinite(p[0]) and math.isfinite(p[1]) and math.isfinite(p[2])
+                                for p in tpos
+                            ]
+                            for vi, (raw_ok, tr_ok) in enumerate(zip(fmask, tfinite)):
+                                if raw_ok and not tr_ok:
+                                    stats["non_finite_transforms"] += 1
+
+                        ni = len(indices)
+                        for k in range(0, ni - 2, 3):
+                            i0, i1, i2 = indices[k], indices[k + 1], indices[k + 2]
+                            if i0 >= nv or i1 >= nv or i2 >= nv or i0 < 0 or i1 < 0 or i2 < 0:
+                                stats["out_of_range_indices"] += 1
+                                continue
+                            stats["triangles_checked"] += 1
+                            if not (tfinite[i0] and tfinite[i1] and tfinite[i2]):
+                                continue
+                            v0, v1, v2 = tpos[i0], tpos[i1], tpos[i2]
+                            nx, ny, nz, area = _safe_triangle_normal_and_area(v0, v1, v2)
+                            if area <= DEGEN_AREA_EPS:
+                                stats["degenerate_triangles"] += 1
+                                continue
+                            x0, y0, z0 = v0
+                            x1, y1, z1 = v1
+                            x2, y2, z2 = v2
+                            scene_tris.append((
+                                v0, v1, v2, (nx, ny, nz),
+                                min(x0, x1, x2), max(x0, x1, x2),
+                                min(y0, y1, y2), max(y0, y1, y2),
+                                min(z0, z1, z2), max(z0, z1, z2),
+                            ))
+
+            children = node.get("children")
+            if isinstance(children, list):
+                path_set = set(path)
+                for ch in reversed(children):
+                    if _is_strict_int(ch) and 0 <= ch < n_nodes:
+                        if ch not in path_set:
+                            stack.append((ch, world_mat, path + (ch,)))
+
+        if not hit_limit and len(scene_tris) >= 2:
+            stats["zfight_pairs"] += _detect_zfight_in_scene(scene_tris, eps)
+
+    return stats
+
+
+def _audit_glb_dir(glb_dir: str, eps: float) -> Dict[str, Any]:
+    totals: Dict[str, Any] = {
+        "files_checked": 0,
+        "triangles_checked": 0,
+        "zfight_pairs": 0,
+        "degenerate_triangles": 0,
+        "nan_inf_vertices": 0,
+        "non_finite_transforms": 0,
+        "truncated_buffers": 0,
+        "out_of_range_indices": 0,
+        "node_cycles": 0,
+        "hierarchy_expansion_limit": 0,
+        "parse_errors": 0,
+        "missing_dir": False,
+    }
+    if not os.path.isdir(glb_dir):
+        totals["missing_dir"] = True
+        totals["parse_errors"] = 1
+        return totals
+
+    glb_files: List[str] = []
+    for root, _, files in os.walk(glb_dir):
+        for fn in sorted(files):
+            if fn.lower().endswith(".glb"):
+                glb_files.append(os.path.join(root, fn))
+    glb_files.sort()
+
+    for path in glb_files:
+        res = _audit_glb_file(path, eps)
+        for k, v in res.items():
+            totals[k] += v
+    return totals
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Luau Lexer, Parser & Evaluator
+# ---------------------------------------------------------------------------
+
+class _LuauError(Exception):
+    pass
+
+
+class _ReturnSignal(Exception):
+    def __init__(self, values: List[Any]):
+        self.values = values
+
+
+class _BreakSignal(Exception):
+    pass
+
+
+class _ContinueSignal(Exception):
+    pass
+
+
+class _Multi:
+    __slots__ = ("values",)
+
+    def __init__(self, values: List[Any]):
+        self.values = values
+
+
+def _first_val(v: Any) -> Any:
+    if isinstance(v, _Multi):
+        return v.values[0] if v.values else None
+    return v
+
+
+def _expand_vals(v: Any) -> List[Any]:
+    if isinstance(v, _Multi):
+        return list(v.values)
+    return [v]
+
+
+def _is_truthy(v: Any) -> bool:
+    v = _first_val(v)
+    return v is not None and v is not False
+
+
+def _lkey(k: Any) -> Optional[Tuple[str, Any]]:
+    """Tagged Lua table key so 1, true, and '1' never collide."""
+    k = _first_val(k)
+    if k is None:
+        return None
+    if isinstance(k, bool):
+        return ("bool", k)
+    if isinstance(k, (int, float)):
+        if math.isnan(k):
+            return None
+        if math.isfinite(k) and k == math.trunc(k):
+            return ("num", int(k))
+        return ("num", float(k))
+    if isinstance(k, str):
+        return ("str", k)
+    return ("obj", id(k))
+
+
+def _untag_key(tk: Tuple[str, Any]) -> Any:
+    return tk[1]
+
+
+class _LuaTable:
+    __slots__ = ("data", "mt")
+
+    def __init__(self) -> None:
+        self.data: Dict[Tuple[str, Any], Any] = {}
+        self.mt: Optional[_LuaTable] = None
+
+    def get(self, key: Any) -> Any:
+        tk = _lkey(key)
+        if tk is None:
+            return None
+        val = self.data.get(tk)
+        if val is not None:
+            return val
+        if self.mt is not None:
+            idx_fn = self.mt.get("__index")
+            if isinstance(idx_fn, _LuaTable):
+                return idx_fn.get(key)
+        return None
+
+    def set(self, key: Any, val: Any) -> None:
+        tk = _lkey(key)
+        if tk is None:
+            return
+        val = _first_val(val)
+        if val is None:
+            self.data.pop(tk, None)
+        else:
+            self.data[tk] = val
+
+    def array_len(self) -> int:
+        i = 1
+        while ("num", i) in self.data:
+            i += 1
+        return i - 1
+
+    def iter_all_values(self) -> List[Any]:
+        """Iterate ALL values: array indices 1..n FIRST, then ALL remaining hash entries."""
+        out: List[Any] = []
+        seen: set = set()
+        n = self.array_len()
+        for i in range(1, n + 1):
+            tk = ("num", i)
+            seen.add(tk)
+            out.append(self.data[tk])
+        for tk, v in self.data.items():
+            if tk not in seen:
+                out.append(v)
+        return out
+
+    def iter_all_items(self) -> List[Tuple[Any, Any]]:
+        out: List[Tuple[Any, Any]] = []
+        seen: set = set()
+        n = self.array_len()
+        for i in range(1, n + 1):
+            tk = ("num", i)
+            seen.add(tk)
+            out.append((i, self.data[tk]))
+        for tk, v in self.data.items():
+            if tk not in seen:
+                out.append((tk[1], v))
+        return out
+
+
+class _LuaEnv:
+    __slots__ = ("vars", "parent")
+
+    def __init__(self, parent: Optional[_LuaEnv] = None):
+        self.vars: Dict[str, Any] = {}
+        self.parent = parent
+
+    def get(self, name: str) -> Any:
+        env: Optional[_LuaEnv] = self
+        while env is not None:
+            if name in env.vars:
+                return env.vars[name]
+            env = env.parent
+        return None
+
+    def set_existing(self, name: str, val: Any) -> None:
+        val = _first_val(val)
+        env: Optional[_LuaEnv] = self
+        while env is not None:
+            if name in env.vars:
+                env.vars[name] = val
+                return
+            env = env.parent
+        # Fallback: set in root (global)
+        root = self
+        while root.parent is not None:
+            root = root.parent
+        root.vars[name] = val
+
+    def define(self, name: str, val: Any) -> None:
+        self.vars[name] = _first_val(val)
+
+
+class _LuaClosure:
+    __slots__ = ("params", "has_vararg", "body", "env")
+
+    def __init__(self, params: List[str], has_vararg: bool, body: List[Any], env: _LuaEnv):
+        self.params = params
+        self.has_vararg = has_vararg
+        self.body = body
+        self.env = env
+
+
+_LUA_KEYWORDS = frozenset({
+    "and", "break", "do", "else", "elseif", "end", "false", "for",
+    "function", "if", "in", "local", "nil", "not", "or", "repeat",
+    "return", "then", "true", "until", "while",
+})
+
+_LUA_OPS_3 = ("..=", "...")
+_LUA_OPS_2 = (
+    "==", "~=", "<=", ">=", "..", "//",
+    "+=", "-=", "*=", "/=", "%=", "^=", "->", "::",
+)
+_LUA_OPS_1 = "+-*/%^#=<>,.;:()[]{}?&|"
+
+
+def _match_long_bracket(src: str, pos: int) -> Optional[int]:
+    """If src[pos:] starts with [=*[ return number of '=' signs, else None."""
+    if pos >= len(src) or src[pos] != "[":
+        return None
+    j = pos + 1
+    while j < len(src) and src[j] == "=":
+        j += 1
+    if j < len(src) and src[j] == "[":
+        return j - pos - 1
+    return None
+
+
+def _read_long_string(src: str, pos: int, eq_count: int) -> Tuple[str, int]:
+    start = pos + eq_count + 2
+    closer = "]" + ("=" * eq_count) + "]"
+    end = src.find(closer, start)
+    if end == -1:
+        raise _LuauError("Unterminated long bracket string/comment")
+    content = src[start:end]
+    if content.startswith("\r\n"):
+        content = content[2:]
+    elif content.startswith("\n"):
+        content = content[1:]
+    return (content, end + len(closer))
+
+
+def _lex_luau(src: str) -> List[Tuple[str, Any]]:
+    tokens: List[Tuple[str, Any]] = []
+    n = len(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        if ch in " \t\r\n\f\v":
+            i += 1
+            continue
