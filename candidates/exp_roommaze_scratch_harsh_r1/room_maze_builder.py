@@ -598,3 +598,573 @@ def _build_pad_chain(
                 if _aabb_gap_h(box, f_out) < stop_gap_target:
                     break
                 # Ensure this pad is reachable from cur_box.
+                if _aabb_gap_h(cur_box, box) > max_step_gap:
+                    break
+                placed.append(box)
+                occupied.append(box)
+                cur_box = box
+                cur_y = py_top
+        # Guarantee total walkables >= min_pads_total by adding side pads near f_in.
+        side_tries = 0
+        while 2 + len(placed) < min_pads_total and side_tries < 12:
+            side_tries += 1
+            anchor = f_in if side_tries % 2 == 1 else (placed[0] if placed else f_in)
+            acx = (anchor[0] + anchor[3]) * 0.5
+            acz = (anchor[2] + anchor[5]) * 0.5
+            perp_x, perp_z = -uz, ux
+            sgn = 1.0 if side_tries % 2 == 1 else -1.0
+            tx = acx + perp_x * sgn * (pad_sx + 1.4)
+            tz = acz + perp_z * sgn * (pad_sz + 1.4)
+            pos = _find_non_overlapping_pos(
+                pad_sx, pad_sz, max_x, max_z, occupied, PAD_MARGIN, rng,
+                prefer_x=tx, prefer_z=tz, max_dist=5.5,
+            )
+            if pos is None:
+                continue
+            px, pz = pos
+            sy = PAD_H_MIN + 0.04 * (len(placed) + 1)
+            box = (px - pad_sx * 0.5, start_y - sy, pz - pad_sz * 0.5,
+                   px + pad_sx * 0.5, start_y, pz + pad_sz * 0.5)
+            if _aabb_gap_h(box, f_out) >= stop_gap_target and _aabb_gap_h(anchor, box) <= max_step_gap:
+                placed.append(box)
+                occupied.append(box)
+        return placed
+
+    # Standard connected bridge from f_in to f_out (all gaps <= max_step_gap).
+    direct_gap = _aabb_gap_h(f_in, f_out)
+    n_needed = max(0, math.ceil(direct_gap / max(1.0, max_step_gap - 0.8)) - 1)
+    n_target = max(n_needed, min_pads_total - 2)
+    cur_box = f_in
+    cur_y = start_y
+
+    if n_needed > 0:
+        for i in range(n_needed):
+            frac = (i + 1) / (n_needed + 1)
+            tx = in_cx + dx * frac
+            tz = in_cz + dz * frac
+            pos = _find_non_overlapping_pos(
+                pad_sx, pad_sz, max_x, max_z, occupied, PAD_MARGIN, rng,
+                prefer_x=tx, prefer_z=tz, max_dist=3.5,
+            )
+            if pos is None:
+                break
+            px, pz = pos
+            py_top = start_y + (end_y - start_y) * frac
+            if py_top - cur_y > max_step_up:
+                py_top = cur_y + max_step_up
+            sy = PAD_H_MIN + 0.03 * (i + 1)
+            box = (px - pad_sx * 0.5, py_top - sy, pz - pad_sz * 0.5,
+                   px + pad_sx * 0.5, py_top, pz + pad_sz * 0.5)
+            placed.append(box)
+            occupied.append(box)
+            cur_box = box
+            cur_y = py_top
+
+    # Add extra side pads near f_in / chain until min_pads_total is reached.
+    extra_tries = 0
+    while 2 + len(placed) < n_target + 2 and extra_tries < 14:
+        extra_tries += 1
+        ref = f_in if extra_tries % 2 == 1 else cur_box
+        rcx = (ref[0] + ref[3]) * 0.5
+        rcz = (ref[2] + ref[5]) * 0.5
+        perp_x, perp_z = -uz, ux
+        sgn = 1.0 if extra_tries % 2 == 1 else -1.0
+        tx = rcx + perp_x * sgn * (pad_sx + 1.2)
+        tz = rcz + perp_z * sgn * (pad_sz + 1.2)
+        pos = _find_non_overlapping_pos(
+            pad_sx, pad_sz, max_x, max_z, occupied, PAD_MARGIN, rng,
+            prefer_x=tx, prefer_z=tz, max_dist=5.5,
+        )
+        if pos is None:
+            continue
+        px, pz = pos
+        sy = PAD_H_MIN + 0.05 * (len(placed) + 1)
+        py_top = start_y + (0.4 * (len(placed) % 2))
+        box = (px - pad_sx * 0.5, py_top - sy, pz - pad_sz * 0.5,
+               px + pad_sx * 0.5, py_top, pz + pad_sz * 0.5)
+        if _aabb_gap_h(ref, box) <= max_step_gap and (py_top - start_y) <= max_step_up:
+            placed.append(box)
+            occupied.append(box)
+    return placed
+
+
+def _build_room_for_archetype(
+    tier: int,
+    rm: dict,
+    arch_name: str,
+    mode: str,
+    profile: tuple[int, int, int, int],
+    rng: random.Random,
+    wall_orient_x: bool,
+) -> list[dict]:
+    spec = TIER_SPECS[tier]
+    n_hazard, n_pillar, n_wall, n_anchor = profile
+    max_x = int(rm["rw"]) * CELL_M
+    max_z = int(rm["rh"]) * CELL_M
+    in_x, in_z = _door_local_xz(rm, rm["door_in"])
+    out_x, out_z = _door_local_xz(rm, rm["door_out"])
+
+    prev_gap_h = spec["prev_gap_h"]
+    prev_up = spec["prev_up"]
+    max_gap_h = spec["max_gap_h"]
+    max_up = spec["max_up"]
+
+    is_horiz_gate = mode in ("horiz", "t5_chasm")
+    is_vert_gate = mode in ("vert", "t5_spire", "t5_vault")
+    min_pads = 4 if mode == "t5_vault" else 3
+
+    # Determine door floor heights.
+    in_y = 0.0
+    if mode == "t1":
+        out_y = _r3(rng.uniform(0.35, 2.2))
+    elif mode == "horiz":
+        out_y = _r3(rng.uniform(0.4, min(2.4, max_up - 0.5)))
+    elif mode == "vert":
+        lo_y = prev_up + 0.22
+        hi_y = max_up - 0.18
+        out_y = _r3(rng.uniform(lo_y, hi_y))
+    else:
+        # T5: all 3 archetypes require 14.0 < dy <= 16.0.
+        lo_y = 14.0 + 0.25
+        hi_y = 16.0 - 0.22
+        out_y = _r3(rng.uniform(lo_y, hi_y))
+
+    # Pick door pad sizes. For horiz_gate rooms, clamp pad size so actual gap >= lo_g.
+    lo_g = (15.5 + GAP_EPS) if mode == "t5_chasm" else (prev_gap_h + GAP_EPS)
+    pad_sx = PAD_MIN_SZ
+    pad_sz = PAD_MIN_SZ
+    if not is_horiz_gate:
+        pad_sx = _r3(rng.uniform(1.85, 2.35))
+        pad_sz = _r3(rng.uniform(1.85, 2.35))
+
+    f_in = _door_floor_box(in_x, in_z, pad_sx, pad_sz, in_y, PAD_H_MIN, max_x, max_z)
+    f_out = _door_floor_box(out_x, out_z, pad_sx, pad_sz, out_y, PAD_H_MIN + 0.02, max_x, max_z)
+    if _xz_overlap_margin(f_in, f_out, PAD_MARGIN):
+        pad_sx = PAD_MIN_SZ
+        pad_sz = PAD_MIN_SZ
+        f_in = _door_floor_box(in_x, in_z, pad_sx, pad_sz, in_y, PAD_H_MIN, max_x, max_z)
+        f_out = _door_floor_box(out_x, out_z, pad_sx, pad_sz, out_y, PAD_H_MIN + 0.02, max_x, max_z)
+
+    # Walkable boxes list: index 0 = f_in, index 1 = f_out, 2.. = intermediate platforms.
+    walkables: list[tuple[float, float, float, float, float, float]] = [f_in, f_out]
+    plat_sx = _r3(rng.uniform(1.75, 2.25))
+    plat_sz = _r3(rng.uniform(1.75, 2.25))
+
+    if is_horiz_gate:
+        hi_g = max_gap_h - HI_PAD_MARGIN
+        direct_gap = _aabb_gap_h(f_in, f_out)
+        occupied = list(walkables)
+        inter: list[tuple[float, float, float, float, float, float]] = []
+
+        in_cx = (f_in[0] + f_in[3]) * 0.5
+        in_cz = (f_in[2] + f_in[5]) * 0.5
+        out_cx = (f_out[0] + f_out[3]) * 0.5
+        out_cz = (f_out[2] + f_out[5]) * 0.5
+        dx = out_cx - in_cx
+        dz = out_cz - in_cz
+        d = math.hypot(dx, dz)
+        ux = dx / d if d > 1e-6 else 1.0
+        uz = dz / d if d > 1e-6 else 0.0
+        perp_x, perp_z = -uz, ux
+
+        if direct_gap > hi_g:
+            target_gap = (lo_g + hi_g) * 0.5
+            # Binary search along (in_cx, in_cz) -> (out_cx, out_cz) for exact pre-cut pad center.
+            hx_p = plat_sx * 0.5
+            hz_p = plat_sz * 0.5
+            t_lo, t_hi = 0.0, 1.0
+            for _ in range(28):
+                t_mid = (t_lo + t_hi) * 0.5
+                cx = in_cx + dx * t_mid
+                cz = in_cz + dz * t_mid
+                test_b = (cx - hx_p, in_y - PAD_H_MIN, cz - hz_p, cx + hx_p, in_y, cz + hz_p)
+                if _aabb_gap_h(test_b, f_out) > target_gap:
+                    t_lo = t_mid
+                else:
+                    t_hi = t_mid
+            t_cut = (t_lo + t_hi) * 0.5
+            cut_x = in_cx + dx * t_cut
+            cut_z = in_cz + dz * t_cut
+            cut_pos = _find_non_overlapping_pos(
+                plat_sx, plat_sz, max_x, max_z, occupied, PAD_MARGIN, rng,
+                prefer_x=cut_x, prefer_z=cut_z, max_dist=1.8,
+            )
+            if cut_pos is not None:
+                cpx, cpz = cut_pos
+                sy = PAD_H_MIN + 0.05
+                cut_box = (cpx - hx_p, in_y - sy, cpz - hz_p, cpx + hx_p, in_y, cpz + hz_p)
+                cut_gap_out = _aabb_gap_h(cut_box, f_out)
+                if lo_g <= cut_gap_out <= hi_g:
+                    # Bridge evenly from f_in to cut_box with hops <= prev_gap_h - 0.6.
+                    bridge_gap = _aabb_gap_h(f_in, cut_box)
+                    n_mid = max(0, math.ceil(bridge_gap / max(1.0, prev_gap_h - 0.8)) - 1)
+                    if n_mid > 0:
+                        for mi in range(n_mid):
+                            frac = (mi + 1) / (n_mid + 1)
+                            mx = in_cx + (cpx - in_cx) * frac
+                            mz = in_cz + (cpz - in_cz) * frac
+                            mpos = _find_non_overlapping_pos(
+                                plat_sx, plat_sz, max_x, max_z, occupied + [cut_box], PAD_MARGIN, rng,
+                                prefer_x=mx, prefer_z=mz, max_dist=2.5,
+                            )
+                            if mpos is None:
+                                continue
+                            px, pz = mpos
+                            msy = PAD_H_MIN + 0.03 * (mi + 1)
+                            mbox = (px - hx_p, in_y - msy, pz - hz_p, px + hx_p, in_y, pz + hz_p)
+                            if _aabb_gap_h(mbox, f_out) >= lo_g:
+                                inter.append(mbox)
+                                occupied.append(mbox)
+                    inter.append(cut_box)
+                    occupied.append(cut_box)
+
+        # Ensure walkables >= min_pads with side pads anchored near f_in / inter[0]
+        # that stay strictly >= lo_g away from f_out.
+        side_tries = 0
+        while 2 + len(inter) < min_pads and side_tries < 20:
+            side_tries += 1
+            ref = f_in if side_tries % 2 == 1 else (inter[0] if inter else f_in)
+            rcx = (ref[0] + ref[3]) * 0.5
+            rcz = (ref[2] + ref[5]) * 0.5
+            sgn = 1.0 if (side_tries % 4 in (1, 2)) else -1.0
+            dist_off = (plat_sx + 1.3) + (0.9 * (side_tries // 4))
+            tx = rcx + perp_x * sgn * dist_off
+            tz = rcz + perp_z * sgn * dist_off
+            pos = _find_non_overlapping_pos(
+                plat_sx, plat_sz, max_x, max_z, occupied, PAD_MARGIN, rng,
+                prefer_x=tx, prefer_z=tz, max_dist=6.0,
+            )
+            if pos is None:
+                continue
+            px, pz = pos
+            sy = PAD_H_MIN + 0.04 * (len(inter) + 1)
+            box = (px - plat_sx * 0.5, in_y - sy, pz - plat_sz * 0.5,
+                   px + plat_sx * 0.5, in_y, pz + plat_sz * 0.5)
+            if _aabb_gap_h(box, f_out) >= lo_g and _aabb_gap_h(ref, box) <= prev_gap_h:
+                inter.append(box)
+                occupied.append(box)
+        walkables.extend(inter)
+
+    elif is_vert_gate:
+        # Pure vertical gate: h_gap from reachable set S to f_out must be <= prev_gap_h,
+        # AND every pad in S has y_top == in_y so dy to f_out is strictly in (prev_up, max_up].
+        direct_gap = _aabb_gap_h(f_in, f_out)
+        occupied = list(walkables)
+        inter: list[tuple[float, float, float, float, float, float]] = []
+
+        in_cx = (f_in[0] + f_in[3]) * 0.5
+        in_cz = (f_in[2] + f_in[5]) * 0.5
+        out_cx = (f_out[0] + f_out[3]) * 0.5
+        out_cz = (f_out[2] + f_out[5]) * 0.5
+        dx = out_cx - in_cx
+        dz = out_cz - in_cz
+        d = math.hypot(dx, dz)
+        ux = dx / d if d > 1e-6 else 1.0
+        uz = dz / d if d > 1e-6 else 0.0
+        perp_x, perp_z = -uz, ux
+
+        cur = f_in
+        step_limit = max(2.0, prev_gap_h - 1.5)
+        if direct_gap > prev_gap_h - 0.5:
+            n_steps = max(1, math.ceil(direct_gap / step_limit) - 1)
+            for i in range(n_steps):
+                frac = (i + 1) / (n_steps + 1)
+                tx = in_cx + dx * frac
+                tz = in_cz + dz * frac
+                pos = _find_non_overlapping_pos(
+                    plat_sx, plat_sz, max_x, max_z, occupied, PAD_MARGIN, rng,
+                    prefer_x=tx, prefer_z=tz, max_dist=3.0,
+                )
+                if pos is None:
+                    continue
+                px, pz = pos
+                sy = PAD_H_MIN + 0.03 * (i + 1)
+                box = (px - plat_sx * 0.5, in_y - sy, pz - plat_sz * 0.5,
+                       px + plat_sx * 0.5, in_y, pz + plat_sz * 0.5)
+                inter.append(box)
+                occupied.append(box)
+                cur = box
+
+        # Add extra side pads (all on the S side at y == in_y) so walkables >= min_pads.
+        extra_tries = 0
+        while 2 + len(inter) < min_pads and extra_tries < 20:
+            extra_tries += 1
+            ref = f_in if extra_tries % 2 == 1 else cur
+            rcx = (ref[0] + ref[3]) * 0.5
+            rcz = (ref[2] + ref[5]) * 0.5
+            sgn = 1.0 if (extra_tries % 4 in (1, 2)) else -1.0
+            tx = rcx + perp_x * sgn * (plat_sx + 1.4)
+            tz = rcz + perp_z * sgn * (plat_sz + 1.4)
+            pos = _find_non_overlapping_pos(
+                plat_sx, plat_sz, max_x, max_z, occupied, PAD_MARGIN, rng,
+                prefer_x=tx, prefer_z=tz, max_dist=6.0,
+            )
+            if pos is None:
+                continue
+            px, pz = pos
+            sy = PAD_H_MIN + 0.04 * (len(inter) + 1)
+            box = (px - plat_sx * 0.5, in_y - sy, pz - plat_sz * 0.5,
+                   px + plat_sx * 0.5, in_y, pz + plat_sz * 0.5)
+            if _aabb_gap_h(ref, box) <= prev_gap_h:
+                inter.append(box)
+                occupied.append(box)
+        walkables.extend(inter)
+
+    else:
+        # T1 standard stepping room.
+        inter = _build_pad_chain(
+            f_in, f_out, max_x, max_z,
+            min_pads_total=min_pads,
+            max_step_gap=max_gap_h,
+            start_y=in_y,
+            end_y=out_y,
+            max_step_up=max_up,
+            pad_sx=plat_sx,
+            pad_sz=plat_sz,
+            rng=rng,
+            stop_gap_target=None,
+        )
+        walkables.extend(inter)
+
+    parts: list[dict] = []
+    for wi, (x0, y0, z0, x1, y1, z1) in enumerate(walkables):
+        kind = "floor" if wi in (0, 1) else "platform"
+        parts.append(_make_part(
+            (x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5,
+            x1 - x0, y1 - y0, z1 - z0, kind,
+        ))
+
+    occupied_xz: list[tuple[float, float, float, float, float, float]] = list(walkables)
+
+    # Grapple anchors for T4 & T5.
+    if n_anchor > 0:
+        s_prev = _reachable_set(walkables, 0, prev_gap_h, prev_up, reverse=False)
+        u_idx, v_idx, _hg, _dy = _find_cut_edge(walkables, s_prev, 1)
+        ax, az, bx, bz = _closest_points_xz(walkables[u_idx], walkables[v_idx])
+        mid_x = (ax + bx) * 0.5
+        mid_z = (az + bz) * 0.5
+
+        cut_dx = bx - ax
+        cut_dz = bz - az
+        cut_len = math.hypot(cut_dx, cut_dz)
+        if cut_len < 1e-6:
+            ux, uz = 1.0, 0.0
+        else:
+            ux, uz = cut_dx / cut_len, cut_dz / cut_len
+        px_dir, pz_dir = -uz, ux
+
+        max_pad_y = max(w[4] for w in walkables)
+        a_sx = _r3(rng.uniform(0.95, 1.30))
+        a_sz = _r3(rng.uniform(0.95, 1.30))
+        a_sy = _r3(rng.uniform(1.10, 1.55))
+        ay0 = min(ANCHOR_TOP_LIMIT - a_sy, max_pad_y + ANCHOR_ABOVE_PAD + rng.uniform(0.05, 0.35))
+        ay_mid = ay0 + a_sy * 0.5
+
+        if n_anchor == 1:
+            pos = _find_non_overlapping_pos(
+                a_sx, a_sz, max_x, max_z, occupied_xz, XZ_SEP, rng,
+                prefer_x=mid_x, prefer_z=mid_z, max_dist=0.95,
+            )
+            if pos is None:
+                pos = _find_non_overlapping_pos(
+                    a_sx, a_sz, max_x, max_z, occupied_xz, XZ_SEP, rng,
+                    prefer_x=mid_x, prefer_z=mid_z, max_dist=4.5,
+                )
+            if pos is None:
+                raise RuntimeError(f"T{tier} {arch_name}: cannot place single anchor")
+            cx, cz = pos
+            box = (cx - a_sx * 0.5, ay0, cz - a_sz * 0.5,
+                   cx + a_sx * 0.5, ay0 + a_sy, cz + a_sz * 0.5)
+            occupied_xz.append(box)
+            parts.append(_make_part(cx, ay_mid, cz, a_sx, a_sy, a_sz, "anchor"))
+        else:
+            # Dual anchors: center-to-center >= 3.0m, edge-to-edge >= 1.8m (target >= 2.1m),
+            # both centers <= 5.5m from true min-gap cut midpoint.
+            half_span = max(1.85, (max(a_sx, a_sz) + 2.15) * 0.5)
+            placed_pair = False
+            for axis_x, axis_z in ((px_dir, pz_dir), (ux, uz)):
+                p1x = mid_x + axis_x * half_span
+                p1z = mid_z + axis_z * half_span
+                p2x = mid_x - axis_x * half_span
+                p2z = mid_z - axis_z * half_span
+                pos1 = _find_non_overlapping_pos(
+                    a_sx, a_sz, max_x, max_z, occupied_xz, XZ_SEP, rng,
+                    prefer_x=p1x, prefer_z=p1z, max_dist=2.2,
+                )
+                if pos1 is None or math.hypot(pos1[0] - mid_x, pos1[1] - mid_z) > 5.4:
+                    continue
+                b1 = (pos1[0] - a_sx * 0.5, ay0, pos1[1] - a_sz * 0.5,
+                      pos1[0] + a_sx * 0.5, ay0 + a_sy, pos1[1] + a_sz * 0.5)
+                temp_occ = occupied_xz + [b1]
+                pos2 = _find_non_overlapping_pos(
+                    a_sx, a_sz, max_x, max_z, temp_occ, XZ_SEP, rng,
+                    prefer_x=p2x, prefer_z=p2z, max_dist=2.2,
+                )
+                if pos2 is None or math.hypot(pos2[0] - mid_x, pos2[1] - mid_z) > 5.4:
+                    continue
+                b2 = (pos2[0] - a_sx * 0.5, ay0, pos2[1] - a_sz * 0.5,
+                      pos2[0] + a_sx * 0.5, ay0 + a_sy, pos2[1] + a_sz * 0.5)
+                c2c = math.hypot(pos1[0] - pos2[0], pos1[1] - pos2[1])
+                e2e = _aabb_gap_h(b1, b2)
+                if c2c >= 3.0 and e2e >= 1.85:
+                    occupied_xz.extend([b1, b2])
+                    parts.append(_make_part(pos1[0], ay_mid, pos1[1], a_sx, a_sy, a_sz, "anchor"))
+                    parts.append(_make_part(pos2[0], ay_mid + 0.08, pos2[1], a_sx, a_sy, a_sz, "anchor"))
+                    placed_pair = True
+                    break
+            if not placed_pair:
+                # Fallback: pick any valid pair within 5.4m of midpoint.
+                pos1 = _find_non_overlapping_pos(
+                    a_sx, a_sz, max_x, max_z, occupied_xz, XZ_SEP, rng,
+                    prefer_x=mid_x + half_span, prefer_z=mid_z, max_dist=5.3,
+                )
+                if pos1 is None:
+                    raise RuntimeError(f"T{tier} {arch_name}: cannot place dual anchor 1")
+                b1 = (pos1[0] - a_sx * 0.5, ay0, pos1[1] - a_sz * 0.5,
+                      pos1[0] + a_sx * 0.5, ay0 + a_sy, pos1[1] + a_sz * 0.5)
+                occ2 = occupied_xz + [b1]
+                pos2 = None
+                for k in range(24):
+                    ang = (2.0 * math.pi * k) / 24.0
+                    tx = mid_x + math.cos(ang) * half_span
+                    tz = mid_z + math.sin(ang) * half_span
+                    cand = _find_non_overlapping_pos(
+                        a_sx, a_sz, max_x, max_z, occ2, XZ_SEP, rng,
+                        prefer_x=tx, prefer_z=tz, max_dist=5.3,
+                    )
+                    if cand is None:
+                        continue
+                    b2 = (cand[0] - a_sx * 0.5, ay0, cand[1] - a_sz * 0.5,
+                          cand[0] + a_sx * 0.5, ay0 + a_sy, cand[1] + a_sz * 0.5)
+                    if math.hypot(pos1[0] - cand[0], pos1[1] - cand[1]) >= 3.0 and _aabb_gap_h(b1, b2) >= 1.85:
+                        pos2 = cand
+                        break
+                if pos2 is None:
+                    raise RuntimeError(f"T{tier} {arch_name}: cannot place dual anchor 2")
+                b2 = (pos2[0] - a_sx * 0.5, ay0, pos2[1] - a_sz * 0.5,
+                      pos2[0] + a_sx * 0.5, ay0 + a_sy, pos2[1] + a_sz * 0.5)
+                occupied_xz.extend([b1, b2])
+                parts.append(_make_part(pos1[0], ay_mid, pos1[1], a_sx, a_sy, a_sz, "anchor"))
+                parts.append(_make_part(pos2[0], ay_mid + 0.08, pos2[1], a_sx, a_sy, a_sz, "anchor"))
+
+    # Place non-walkable obstacles with varied dimensions & balanced wall orientations.
+    for hi in range(n_hazard):
+        hsx = _r3(rng.uniform(1.15, 2.35))
+        hsz = _r3(rng.uniform(1.15, 2.35))
+        hsy = _r3(rng.uniform(0.45, 1.05))
+        pos = _find_non_overlapping_pos(hsx, hsz, max_x, max_z, occupied_xz, XZ_SEP, rng)
+        if pos is None:
+            raise RuntimeError(f"T{tier} {arch_name}: cannot place hazard {hi}")
+        hx, hz = pos
+        hy0 = 0.05 * hi
+        box = (hx - hsx * 0.5, hy0, hz - hsz * 0.5, hx + hsx * 0.5, hy0 + hsy, hz + hsz * 0.5)
+        occupied_xz.append(box)
+        parts.append(_make_part(hx, hy0 + hsy * 0.5, hz, hsx, hsy, hsz, "hazard"))
+
+    for pi in range(n_pillar):
+        psx = _r3(rng.uniform(0.85, 1.55))
+        psz = _r3(rng.uniform(0.85, 1.55))
+        psy = _r3(rng.uniform(2.20, 5.80))
+        pos = _find_non_overlapping_pos(psx, psz, max_x, max_z, occupied_xz, XZ_SEP, rng)
+        if pos is None:
+            raise RuntimeError(f"T{tier} {arch_name}: cannot place pillar {pi}")
+        px, pz = pos
+        py0 = 0.04 * pi
+        box = (px - psx * 0.5, py0, pz - psz * 0.5, px + psx * 0.5, py0 + psy, pz + psz * 0.5)
+        occupied_xz.append(box)
+        parts.append(_make_part(px, py0 + psy * 0.5, pz, psx, psy, psz, "pillar"))
+
+    for wli in range(n_wall):
+        use_x = wall_orient_x if wli == 0 else (not wall_orient_x)
+        if use_x:
+            wsx = _r3(rng.uniform(2.85, 4.95))
+            wsz = _r3(rng.uniform(0.55, 1.00))
+        else:
+            wsx = _r3(rng.uniform(0.55, 1.00))
+            wsz = _r3(rng.uniform(2.85, 4.95))
+        wsy = _r3(rng.uniform(2.10, 4.60))
+        pos = _find_non_overlapping_pos(wsx, wsz, max_x, max_z, occupied_xz, XZ_SEP, rng)
+        if pos is None:
+            raise RuntimeError(f"T{tier} {arch_name}: cannot place wall {wli}")
+        wx, wz = pos
+        wy0 = 0.06 * wli
+        box = (wx - wsx * 0.5, wy0, wz - wsz * 0.5, wx + wsx * 0.5, wy0 + wsy, wz + wsz * 0.5)
+        occupied_xz.append(box)
+        parts.append(_make_part(wx, wy0 + wsy * 0.5, wz, wsx, wsy, wsz, "wall"))
+
+    return parts
+
+
+def _verify_room_invariants(tier: int, rm: dict, parts: list[dict]) -> None:
+    spec = TIER_SPECS[tier]
+    if rm["door_in"][:2] == rm["door_out"][:2]:
+        raise AssertionError(f"T{tier} R{rm['id']}: same-cell doors")
+    walkables = [_box_from_part(pt) for pt in parts if pt["kind"] in ("floor", "platform")]
+    if len(walkables) < 3:
+        raise AssertionError(f"T{tier} R{rm['id']}: <3 walkable pads")
+    in_x, in_z = _door_local_xz(rm, rm["door_in"])
+    out_x, out_z = _door_local_xz(rm, rm["door_out"])
+    if not (walkables[0][0] <= in_x <= walkables[0][3] and walkables[0][2] <= in_z <= walkables[0][5]):
+        raise AssertionError(f"T{tier} R{rm['id']}: door_in missing exact support")
+    if not (walkables[1][0] <= out_x <= walkables[1][3] and walkables[1][2] <= out_z <= walkables[1][5]):
+        raise AssertionError(f"T{tier} R{rm['id']}: door_out missing exact support")
+
+    fwd = _reachable_set(walkables, 0, spec["max_gap_h"], spec["max_up"], reverse=False)
+    rev = _reachable_set(walkables, 1, spec["max_gap_h"], spec["max_up"], reverse=True)
+    if 1 not in fwd or len(fwd) != len(walkables) or len(rev) != len(walkables):
+        raise AssertionError(
+            f"T{tier} R{rm['id']}: BFS reachability fail fwd={len(fwd)}/{len(walkables)} rev={len(rev)}/{len(walkables)}"
+        )
+    if tier >= 2:
+        prev_reach = _reachable_set(walkables, 0, spec["prev_gap_h"], spec["prev_up"], reverse=False)
+        if 1 in prev_reach:
+            raise AssertionError(f"T{tier} R{rm['id']}: bypassed T{tier - 1} upgrade gate")
+
+
+def _build_tier(tier: int, seed: int) -> dict:
+    rng = random.Random((seed * 1000003) ^ (tier * 972663749))
+    grid, rooms = _generate_layout(tier, rng)
+    spec = TIER_SPECS[tier]
+
+    arch_counts: dict[str, int] = {name: 0 for name, _, _ in ARCHETYPE_DEFS[tier]}
+    wall_orient_x = rng.random() < 0.5
+
+    for rm in rooms:
+        feasible = _feasible_archetypes_for_room(tier, rm)
+        # Balance archetype usage across rooms in the tier while keeping determinism.
+        rng.shuffle(feasible)
+        feasible.sort(key=lambda item: arch_counts[item[0]])
+        arch_name, mode, profile = feasible[0]
+        parts = _build_room_for_archetype(tier, rm, arch_name, mode, profile, rng, wall_orient_x)
+        _verify_room_invariants(tier, rm, parts)
+        rm["archetype"] = arch_name
+        rm["parts"] = parts
+        arch_counts[arch_name] += 1
+        wall_orient_x = not wall_orient_x
+
+    return {
+        "tier": tier,
+        "W": spec["W"],
+        "H": spec["H"],
+        "grid": grid,
+        "rooms": rooms,
+    }
+
+
+def generate_all_tiers(seed: int) -> list[dict]:
+    return [_build_tier(tier, seed) for tier in range(1, 6)]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate T1-T5 Tycoon room mazes.")
+    parser.add_argument("--seed", type=int, required=True, help="Deterministic integer seed.")
+    parser.add_argument("--out", type=Path, required=True, help="Output JSON path.")
+    args = parser.parse_args()
+
+    tiers = generate_all_tiers(args.seed)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(tiers, separators=(",", ":")), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
