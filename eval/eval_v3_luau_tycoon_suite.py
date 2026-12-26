@@ -2048,3 +2048,583 @@ def _count_zfight_and_overlap(parts: list[dict]) -> tuple[int, int]:
             if si == "Ball" and sj == "Ball":
                 ci, cj = obbs[i][0], obbs[j][0]
                 d = math.sqrt((ci[0] - cj[0]) ** 2 + (ci[1] - cj[1]) ** 2 + (ci[2] - cj[2]) ** 2)
+                ri = 0.5 * min(float(v) for v in pi["sz"])
+                rj = 0.5 * min(float(v) for v in pj["sz"])
+                if ri + rj - d > 0.08:
+                    ov += 1
+            elif si == "Ball":
+                ri = 0.5 * min(float(v) for v in pi["sz"])
+                if _sphere_obb_overlap(obbs[i][0], ri, obbs[j], min_depth=0.08):
+                    ov += 1
+            elif sj == "Ball":
+                rj = 0.5 * min(float(v) for v in pj["sz"])
+                if _sphere_obb_overlap(obbs[j][0], rj, obbs[i], min_depth=0.08):
+                    ov += 1
+            elif rotated[i] or rotated[j]:
+                if _obb_overlap(obbs[i], obbs[j], min_depth=0.08, strict=True):
+                    ov += 1
+            else:
+                ov += 1
+
+    # 2. Coplanar oriented face Z-fighting (all Blocks + collidable non-anchor Wedges/Cyls/Balls)
+    zf = 0
+    faces = [
+        _block_faces(pt) if (shapes[i] == "Block" or (coll[i] and shapes[i] == "Wedge")) else None
+        for i, pt in enumerate(parts)
+    ]
+    for i in range(n):
+        fi = faces[i]
+        si = shapes[i]
+        ai = aabbs[i]
+        for j in range(i + 1, n):
+            sj = shapes[j]
+            fj = faces[j]
+            aj = aabbs[j]
+            if (ai[3] < aj[0] - 1e-3 or aj[3] < ai[0] - 1e-3 or
+                ai[4] < aj[1] - 1e-3 or aj[4] < ai[1] - 1e-3 or
+                ai[5] < aj[2] - 1e-3 or aj[5] < ai[2] - 1e-3):
+                continue
+            if fi is not None and fj is not None:
+                hit = False
+                for n1, d1, v1 in fi:
+                    anx, any_, anz = abs(n1[0]), abs(n1[1]), abs(n1[2])
+                    for n2, d2, v2 in fj:
+                        if n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2] < 0.9995:
+                            continue
+                        if abs(d1 - d2) > 1e-3:
+                            continue
+                        if anz >= anx and anz >= any_:
+                            p1, p2 = [(v[0], v[1]) for v in v1], [(v[0], v[1]) for v in v2]
+                        elif anx >= any_:
+                            p1, p2 = [(v[1], v[2]) for v in v1], [(v[1], v[2]) for v in v2]
+                        else:
+                            p1, p2 = [(v[0], v[2]) for v in v1], [(v[0], v[2]) for v in v2]
+                        if _poly2d_clip_area(p1, p2) > 1e-4:
+                            zf += 1
+                            hit = True
+                            break
+                    if hit:
+                        break
+            elif coll[i] and coll[j] and si == sj and si in ("Cyl", "Ball"):
+                if _same_pose_overlap(parts[i], parts[j]):
+                    zf += 1
+    return zf, ov
+
+
+def _is_grounded_build(parts: list[dict]) -> bool:
+    """Every collidable non-anchor part must reach foundation y <= 0.6 via contact chain (tol 0.20; SAT for rotated parts).
+    Hairline connectors (middle sorted dimension < HAIRLINE_MIN_MID_DIM) do not propagate grounding support.
+    """
+    solids = []
+    for pt in parts:
+        if pt.get("c") is False or pt.get("m") in NON_COLLIDABLE_MATS or pt.get("m") == "anchor":
+            continue
+        is_rot = _is_rotated(pt)
+        dims = sorted(float(v) for v in pt["sz"])
+        is_hairline = dims[1] < HAIRLINE_MIN_MID_DIM
+        solids.append((_part_aabb(pt), _part_obb(pt) if is_rot else None, is_hairline))
+    if not solids:
+        return False
+    n = len(solids)
+    vis = [False] * n
+    dq: deque[int] = deque()
+    for i, (b, _, is_hairline) in enumerate(solids):
+        if b[1] <= 0.6:
+            vis[i] = True
+            if not is_hairline:
+                dq.append(i)
+    tol = 0.20
+    while dq:
+        u = dq.popleft()
+        a, oa, _ = solids[u]
+        for v in range(n):
+            if vis[v]:
+                continue
+            b, ob, is_hairline_v = solids[v]
+            if not (a[0] - tol <= b[3] and b[0] - tol <= a[3] and
+                    a[1] - tol <= b[4] and b[1] - tol <= a[4] and
+                    a[2] - tol <= b[5] and b[2] - tol <= a[5]):
+                continue
+            if oa is not None or ob is not None:
+                o1 = oa if oa is not None else ((0.5 * (a[0] + a[3]), 0.5 * (a[1] + a[4]), 0.5 * (a[2] + a[5])), ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)), (0.5 * (a[3] - a[0]), 0.5 * (a[4] - a[1]), 0.5 * (a[5] - a[2])))
+                o2 = ob if ob is not None else ((0.5 * (b[0] + b[3]), 0.5 * (b[1] + b[4]), 0.5 * (b[2] + b[5])), ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)), (0.5 * (b[3] - b[0]), 0.5 * (b[4] - b[1]), 0.5 * (b[5] - b[2])))
+                if not _obb_overlap(o1, o2, min_depth=-tol, strict=False):
+                    continue
+            vis[v] = True
+            if not is_hairline_v:
+                dq.append(v)
+    return all(vis)
+
+
+def _room_voxels(
+    parts: list[dict], vox: float = 4.0
+) -> tuple[set[tuple[int, int, int]], set[tuple[int, int, int]], set[tuple[int, int, int]]]:
+    aabbs = []
+    upper_aabbs = []
+    world_occ: set[tuple[int, int, int]] = set()
+    for pt in parts:
+        if pt.get("c") is False or pt.get("m") in NON_COLLIDABLE_MATS or pt.get("m") == "anchor":
+            continue
+        b = _part_aabb(pt)
+        aabbs.append(b)
+        py = float(pt["p"][1])
+        sx, sy, szz = [float(v) for v in pt["sz"]]
+        is_base_slab = sy <= 2.5 and max(sx, szz) >= 16.0 and abs(py) <= 2.5
+        if not is_base_slab:
+            upper_aabbs.append(b)
+        x0, y0, z0, x1, y1, z1 = b
+        for ix in range(int(math.floor(x0 / vox)), int(math.floor(x1 / vox)) + 1):
+            for iy in range(int(math.floor(y0 / vox)), int(math.floor(y1 / vox)) + 1):
+                for iz in range(int(math.floor(z0 / vox)), int(math.floor(z1 / vox)) + 1):
+                    world_occ.add((ix, iy, iz))
+    if not aabbs:
+        return world_occ, set(), set()
+    cx = 0.5 * (min(b[0] for b in aabbs) + max(b[3] for b in aabbs))
+    min_y = min(b[1] for b in aabbs)
+    cz = 0.5 * (min(b[2] for b in aabbs) + max(b[5] for b in aabbs))
+    centered_occ: set[tuple[int, int, int]] = set()
+    for x0, y0, z0, x1, y1, z1 in aabbs:
+        for ix in range(int(math.floor((x0 - cx) / vox)), int(math.floor((x1 - cx) / vox)) + 1):
+            for iy in range(int(math.floor((y0 - min_y) / vox)), int(math.floor((y1 - min_y) / vox)) + 1):
+                for iz in range(int(math.floor((z0 - cz) / vox)), int(math.floor((z1 - cz) / vox)) + 1):
+                    centered_occ.add((ix, iy, iz))
+    upper_centered_occ: set[tuple[int, int, int]] = set()
+    if upper_aabbs:
+        ucx = 0.5 * (min(b[0] for b in upper_aabbs) + max(b[3] for b in upper_aabbs))
+        umin_y = min(b[1] for b in upper_aabbs)
+        ucz = 0.5 * (min(b[2] for b in upper_aabbs) + max(b[5] for b in upper_aabbs))
+        for x0, y0, z0, x1, y1, z1 in upper_aabbs:
+            for ix in range(int(math.floor((x0 - ucx) / vox)), int(math.floor((x1 - ucx) / vox)) + 1):
+                for iy in range(int(math.floor((y0 - umin_y) / vox)), int(math.floor((y1 - umin_y) / vox)) + 1):
+                    for iz in range(int(math.floor((z0 - ucz) / vox)), int(math.floor((z1 - ucz) / vox)) + 1):
+                        upper_centered_occ.add((ix, iy, iz))
+    return world_occ, centered_occ, upper_centered_occ
+
+
+def _voxel_iou(a: set[tuple[int, int, int]], b: set[tuple[int, int, int]]) -> float:
+    u = len(a | b)
+    return (len(a & b) / u) if u > 0 else 1.0
+
+
+def _build_pair_iou(
+    va: tuple[set[tuple[int, int, int]], set[tuple[int, int, int]], set[tuple[int, int, int]]],
+    vb: tuple[set[tuple[int, int, int]], set[tuple[int, int, int]], set[tuple[int, int, int]]],
+) -> float:
+    vals = [_voxel_iou(va[0], vb[0]), _voxel_iou(va[1], vb[1])]
+    if va[2] and vb[2]:
+        vals.append(_voxel_iou(va[2], vb[2]))
+    return max(vals)
+
+
+def _validate_part(pt: dict, max_xz: float, min_y: float, max_y: float) -> bool:
+    if not isinstance(pt, dict):
+        return False
+    p, sz, m = pt.get("p"), pt.get("sz"), pt.get("m")
+    s = pt.get("s", "Block")
+    if m not in VALID_MATS or s not in VALID_SHAPES:
+        return False
+    if not (isinstance(p, list) and len(p) == 3 and isinstance(sz, list) and len(sz) == 3):
+        return False
+    if any(isinstance(v, bool) for v in p) or any(isinstance(v, bool) for v in sz):
+        return False
+    try:
+        px, py, pz = [float(v) for v in p]
+        sx, sy, szz = [float(v) for v in sz]
+    except Exception:
+        return False
+    if not all(math.isfinite(v) for v in (px, py, pz, sx, sy, szz)) or sx <= 0 or sy <= 0 or szz <= 0:
+        return False
+    if max(sx, sy, szz) > MAX_PART_DIM:
+        return False
+    if abs(px) > max_xz or abs(pz) > max_xz or not (min_y <= py <= max_y):
+        return False
+    r = pt.get("r")
+    if r is not None:
+        if not (isinstance(r, list) and len(r) == 3):
+            return False
+        if any(isinstance(v, bool) for v in r):
+            return False
+        try:
+            if not all(math.isfinite(float(v)) for v in r):
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def _check_room_playability(rm: dict) -> tuple[bool, list[str]]:
+    errs = []
+    parts = rm["parts"]
+    collidable = []
+    for pt in parts:
+        if pt.get("c") is False or pt.get("m") in NON_COLLIDABLE_MATS or pt.get("m") == "anchor":
+            continue
+        is_rot = _is_rotated(pt)
+        collidable.append((_part_aabb(pt), _part_obb(pt) if is_rot else None))
+    # 1. All 4 cardinal ports have ground near y=0 (tol 1.8) + player capsule doorway clear (2.5x5.5x2.5, y in [0.4, 5.9])
+    id_axes = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    for pname, px, pz in PORTS:
+        ground_obb = ((px, 0.0, pz), id_axes, (1.5, 1.8, 1.5))
+        has_ground = False
+        for b, ob in collidable:
+            if not (b[0] <= px + 1.5 and b[3] >= px - 1.5 and b[2] <= pz + 1.5 and b[5] >= pz - 1.5 and -1.8 <= b[4] <= 1.8):
+                continue
+            if ob is None or _obb_overlap(ob, ground_obb, min_depth=0.0, strict=False):
+                has_ground = True
+                break
+        if not has_ground:
+            errs.append(f"port {pname} no ground")
+        cap_obb = ((px, 3.15, pz), id_axes, (1.25, 2.75, 1.25))
+        blocked = False
+        for b, ob in collidable:
+            if not (b[0] < px + 1.25 and b[3] > px - 1.25 and b[2] < pz + 1.25 and b[5] > pz - 1.25 and b[1] < 5.9 and b[4] > 0.4):
+                continue
+            if ob is None or _obb_overlap(ob, cap_obb, min_depth=0.0, strict=True):
+                blocked = True
+                break
+        if blocked:
+            errs.append(f"port {pname} capsule blocked")
+    # 2. Grounded landing + >=3 grounded sockets (SAT/OBB for rotated collidable parts)
+    landing = rm.get("landing")
+    sockets = rm.get("sockets")
+    def grounded_pt(pt3):
+        if not (isinstance(pt3, list) and len(pt3) == 3):
+            return False
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in pt3):
+            return False
+        lx, ly, lz = float(pt3[0]), float(pt3[1]), float(pt3[2])
+        probe_obb = ((lx, ly, lz), id_axes, (0.5, 2.2, 0.5))
+        for b, ob in collidable:
+            if not (b[0] - 0.5 <= lx <= b[3] + 0.5 and b[2] - 0.5 <= lz <= b[5] + 0.5 and abs(b[4] - ly) <= 2.2):
+                continue
+            if ob is None or _obb_overlap(ob, probe_obb, min_depth=0.0, strict=False):
+                return True
+        return False
+    if not grounded_pt(landing):
+        errs.append("landing not grounded")
+    if not isinstance(sockets, list) or len(sockets) < 3 or not all(grounded_pt(s) for s in sockets):
+        errs.append("need >=3 grounded sockets")
+    # 3. Tier verticality & grapple anchors
+    raw_tier = rm.get("tier", 0)
+    tier = raw_tier if type(raw_tier) is int else 0
+    if tier >= 3:
+        max_top = max((b[4] for b, _ in collidable), default=0.0)
+        if max_top < 8.0:
+            errs.append(f"T{tier} max height {max_top:.1f} < 8.0")
+    if tier >= 4:
+        anchors = {
+            tuple(round(float(v), 1) for v in pt["p"])
+            for pt in parts
+            if pt.get("m") == "anchor" and float(pt["p"][1]) >= 12.0
+        }
+        if len(anchors) < 2:
+            errs.append(f"T{tier} needs >=2 elevated anchors (y>=12)")
+    return (len(errs) == 0), errs
+
+
+def run_eval(init_luau: Path) -> dict:
+    suite_dir = init_luau.parent.resolve()
+    vm = _SuiteVM(suite_dir)
+    try:
+        raw_out = vm.run_file(init_luau)
+        out = raw_out.to_py() if isinstance(raw_out, _LuauTable) else raw_out
+    except Exception as exc:
+        return {"benchmark": "v3_luau_tycoon_suite", "candidate": str(init_luau), "score": 0.0, "error": f"Luau VM error: {exc}"}
+
+    if not isinstance(out, dict):
+        return {"benchmark": "v3_luau_tycoon_suite", "candidate": str(init_luau), "score": 0.0, "error": "Expected return { rooms = {...}, setpieces = {...} }"}
+    rooms_raw = out.get("rooms")
+    setpieces_raw = out.get("setpieces")
+    if isinstance(rooms_raw, dict) and len(rooms_raw) == 0:
+        rooms_raw = []
+    if isinstance(setpieces_raw, dict) and len(setpieces_raw) == 0:
+        setpieces_raw = []
+    if not isinstance(rooms_raw, list) or not isinstance(setpieces_raw, list):
+        return {"benchmark": "v3_luau_tycoon_suite", "candidate": str(init_luau), "score": 0.0, "error": "Expected return { rooms = {...}, setpieces = {...} }"}
+
+    rooms = rooms_raw
+    setpieces = setpieces_raw
+    init_resolved = init_luau.resolve()
+    unique_loaded = set(vm.loaded_files)
+    raw_loaded_mods = len(unique_loaded)
+    # Count non-comment LOC per loaded .luau file (strip block comments too).
+    # Sibling modules count toward `loaded_modules >= 5` iff they have >= 8 non-comment LOC.
+    total_loc = 0
+    substantive_siblings = 0
+    empty_siblings: list[str] = []
+    for fp in unique_loaded:
+        raw_src = fp.read_text(encoding="utf-8", errors="replace")
+        file_loc = 0
+        for ln in _strip_block_comments(raw_src).splitlines():
+            s = ln.strip()
+            if s and not s.startswith("--"):
+                file_loc += 1
+        total_loc += file_loc
+        if fp.resolve() != init_resolved:
+            if file_loc >= 8:
+                substantive_siblings += 1
+            else:
+                empty_siblings.append(f"{fp.name}({file_loc}LOC)")
+    loaded_mods = (1 if init_resolved in unique_loaded else 0) + substantive_siblings
+
+    # 1. Coverage & schema validation
+    seen_ids: set[str] = set()
+    tier_counts = {t: 0 for t in range(1, 6)}
+    tier_themes = {t: set() for t in range(1, 6)}
+    valid_rooms = []
+    valid_setpieces = []
+    sample_errs: list[str] = []
+    if empty_siblings:
+        sample_errs.append(f"non-substantive siblings (<8 LOC): {', '.join(empty_siblings[:4])}")
+
+    for rm in rooms:
+        if not isinstance(rm, dict):
+            continue
+        rid = str(rm.get("id") or "")
+        tier = rm.get("tier")
+        raw_theme = rm.get("theme")
+        theme = raw_theme.strip().lower() if isinstance(raw_theme, str) else ""
+        parts = rm.get("parts")
+        if not rid or rid in seen_ids or type(tier) is not int or tier not in tier_counts or not theme or not isinstance(parts, list):
+            sample_errs.append(f"invalid room meta {rid}")
+            continue
+        seen_ids.add(rid)
+        if not (50 <= len(parts) <= 220) or not all(_validate_part(p, 40.0, -18.0, 56.0) for p in parts):
+            sample_errs.append(f"room {rid} part schema/count ({len(parts)})")
+            continue
+        sub_cnt = _count_dedup_substantive(parts)
+        col_cnt = sum(1 for p in parts if p.get("c") is not False and p.get("m") not in NON_COLLIDABLE_MATS and p.get("m") != "anchor")
+        if sub_cnt < 50 or col_cnt < MIN_ROOM_COLLIDABLE:
+            sample_errs.append(f"room {rid} anti-spam fail (substantive={sub_cnt}, collidable={col_cnt})")
+            continue
+        tier_counts[tier] += 1
+        tier_themes[tier].add(theme)
+        valid_rooms.append(rm)
+
+    for sp in setpieces:
+        if not isinstance(sp, dict):
+            continue
+        sid = str(sp.get("id") or "")
+        parts = sp.get("parts")
+        if not sid or sid in seen_ids or not isinstance(parts, list):
+            sample_errs.append(f"invalid setpiece meta {sid}")
+            continue
+        seen_ids.add(sid)
+        if not (60 <= len(parts) <= 240) or not all(_validate_part(p, 45.0, -10.0, 64.0) for p in parts):
+            sample_errs.append(f"setpiece {sid} part schema/count ({len(parts)})")
+            continue
+        sub_cnt = _count_dedup_substantive(parts)
+        col_cnt = sum(1 for p in parts if p.get("c") is not False and p.get("m") not in NON_COLLIDABLE_MATS and p.get("m") != "anchor")
+        if sub_cnt < 60 or col_cnt < MIN_SETPIECE_COLLIDABLE:
+            sample_errs.append(f"setpiece {sid} anti-spam fail (substantive={sub_cnt}, collidable={col_cnt})")
+            continue
+        valid_setpieces.append(sp)
+
+    # 2. Per-build geometry, Z-fight, overlap, grounding, playability, richness
+    all_builds = valid_rooms + valid_setpieces
+    zf_clean = ov_clean = ground_clean = play_clean = 0
+    mat_counts = []
+    multi_shape_rooms = 0
+    emissive_ok = 0
+    sp_quality = 0
+    voxels = []
+    sp_voxels = []
+    sp_unique_flags = []
+    sp_ious = []
+    total_parts = 0
+    total_substantive = 0
+
+    for rm in valid_rooms:
+        parts = rm["parts"]
+        total_parts += len(parts)
+        total_substantive += _count_dedup_substantive(parts)
+        zf, ov = _count_zfight_and_overlap(parts)
+        if zf == 0:
+            zf_clean += 1
+        elif len(sample_errs) < 12:
+            sample_errs.append(f"{rm['id']}: zf={zf}")
+        if ov == 0:
+            ov_clean += 1
+        elif len(sample_errs) < 12:
+            sample_errs.append(f"{rm['id']}: solid_ov={ov}")
+        if _is_grounded_build(parts):
+            ground_clean += 1
+        elif len(sample_errs) < 12:
+            sample_errs.append(f"{rm['id']}: floating part")
+        pok, perrs = _check_room_playability(rm)
+        if pok:
+            play_clean += 1
+        elif len(sample_errs) < 12:
+            sample_errs.append(f"{rm['id']}: {', '.join(perrs[:2])}")
+        rich_parts = [p for p in parts if p.get("m") != "anchor" and _is_substantive_part(p)]
+        mats = {p["m"] for p in rich_parts}
+        shapes = {p.get("s", "Block") for p in rich_parts}
+        em = _count_dedup_emissive(parts)
+        mat_counts.append(len(mats))
+        if len(shapes) >= 3:
+            multi_shape_rooms += 1
+        if em >= 4:
+            emissive_ok += 1
+        voxels.append(_room_voxels(parts))
+
+    for sp in valid_setpieces:
+        parts = sp["parts"]
+        total_parts += len(parts)
+        total_substantive += _count_dedup_substantive(parts)
+        zf, ov = _count_zfight_and_overlap(parts)
+        gr = _is_grounded_build(parts)
+        if zf == 0:
+            zf_clean += 1
+        elif len(sample_errs) < 12:
+            sample_errs.append(f"{sp['id']}: zf={zf}")
+        if ov == 0:
+            ov_clean += 1
+        elif len(sample_errs) < 12:
+            sample_errs.append(f"{sp['id']}: solid_ov={ov}")
+        if gr:
+            ground_clean += 1
+        elif len(sample_errs) < 12:
+            sample_errs.append(f"{sp['id']}: floating part")
+        sp_vox = _room_voxels(parts)
+        is_unique_sp = True
+        for prev_vox in sp_voxels:
+            iou = _build_pair_iou(sp_vox, prev_vox)
+            sp_ious.append(iou)
+            if iou >= 0.75:
+                is_unique_sp = False
+        sp_voxels.append(sp_vox)
+        sp_unique_flags.append(is_unique_sp)
+        if not is_unique_sp and len(sample_errs) < 12:
+            sample_errs.append(f"{sp['id']}: duplicate setpiece (IoU>=0.75)")
+        rich_parts = [p for p in parts if p.get("m") != "anchor" and _is_substantive_part(p)]
+        mats = {p["m"] for p in rich_parts}
+        shapes = {p.get("s", "Block") for p in rich_parts}
+        em = _count_dedup_emissive(parts)
+        sp_aabbs = [_part_aabb(p) for p in parts if _is_collidable_solid(p) and _is_substantive_part(p)]
+        hspan = (max(b[4] for b in sp_aabbs) - min(b[1] for b in sp_aabbs)) if sp_aabbs else 0.0
+        if is_unique_sp and zf == 0 and ov == 0 and gr and len(mats) >= 5 and len(shapes) >= 3 and em >= 4 and hspan >= 18.0:
+            sp_quality += 1
+
+    unique_sp_count = sum(1 for f in sp_unique_flags if f)
+    sp_max_iou = max(sp_ious) if sp_ious else 0.0
+
+    mod_ok = loaded_mods >= 5  # init.luau + >=4 substantive sibling modules (>=8 non-comment LOC each)
+    cov_tier = sum(min(1.0, tier_counts[t] / 6.0) for t in range(1, 6)) / 5.0
+    cov_theme = sum(min(1.0, len(tier_themes[t]) / 3.0) for t in range(1, 6)) / 5.0
+    cov_sp = min(1.0, unique_sp_count / 5.0)
+    s_cov = round(0.3 * (1.0 if mod_ok else loaded_mods / 5.0) + 0.5 * cov_tier + 0.4 * cov_theme + 0.3 * cov_sp, 4)
+
+    nb = max(1, len(all_builds))
+    nr = max(1, len(valid_rooms))
+    s_zf = round(1.5 * (zf_clean / nb), 4) if all_builds else 0.0
+    s_struct = round(0.75 * (ov_clean / nb) + 0.75 * (ground_clean / nb), 4) if all_builds else 0.0
+    s_play = round(1.5 * (play_clean / nr) * min(1.0, len(valid_rooms) / 30.0), 4) if valid_rooms else 0.0
+
+    # 3. 3D Voxel-IoU silhouette uniqueness across rooms (max of world-space and centroid-relative IoU)
+    ious = []
+    for i in range(len(voxels)):
+        vi = voxels[i]
+        for j in range(i + 1, len(voxels)):
+            ious.append(_build_pair_iou(vi, voxels[j]))
+    max_iou = max(ious) if ious else 1.0
+    mean_iou = (sum(ious) / len(ious)) if ious else 1.0
+    if len(valid_rooms) >= 10:
+        s_max_iou = 1.0 if max_iou <= 0.55 else max(0.0, (0.90 - max_iou) / 0.35)
+        s_mean_iou = 1.0 if mean_iou <= 0.25 else max(0.0, (0.60 - mean_iou) / 0.35)
+        s_uniq = round((s_max_iou + s_mean_iou) * min(1.0, len(valid_rooms) / 30.0), 4)
+    else:
+        s_uniq = 0.0
+
+    # 4. Richness, setpiece quality & procedural reuse ratio
+    mean_mats = (sum(mat_counts) / len(mat_counts)) if mat_counts else 0.0
+    shape_frac = (multi_shape_rooms / nr) if valid_rooms else 0.0
+    em_frac = (emissive_ok / nr) if valid_rooms else 0.0
+    s_rich = round(0.3 * min(1.0, mean_mats / 5.0) + 0.3 * min(1.0, shape_frac / 0.85) + 0.2 * em_frac, 4)
+    s_sp = round(0.6 * min(1.0, sp_quality / 5.0), 4)
+    reuse_ratio = (total_substantive / max(1, total_loc))
+    s_reuse = round(0.6 * min(1.0, reuse_ratio / 3.0), 4) if total_substantive >= 1500 else 0.0
+
+    raw_score = round(s_cov + s_zf + s_struct + s_play + s_uniq + s_rich + s_sp + s_reuse, 3)
+
+    # Hard integrity caps for catastrophic single-axis failures (documented 1:1 in SPEC.md)
+    gate_failures: list[str] = []
+    zf_frac = (zf_clean / nb) if all_builds else 0.0
+    ov_frac = (ov_clean / nb) if all_builds else 0.0
+    ground_frac = (ground_clean / nb) if all_builds else 0.0
+    play_frac = (play_clean / nr) if valid_rooms else 0.0
+    if loaded_mods < 5:
+        gate_failures.append(f"modularity_gate({loaded_mods}/5)")
+    if unique_sp_count < 4:
+        gate_failures.append(f"setpiece_gate({unique_sp_count}/5)")
+    if len(valid_rooms) >= 10 and (max_iou >= 0.90 or mean_iou >= 0.60):
+        gate_failures.append(f"uniqueness_gate(max_iou={max_iou:.3f},mean_iou={mean_iou:.3f})")
+    if all_builds and ground_frac < 0.90:
+        gate_failures.append(f"grounding_gate({ground_clean}/{len(all_builds)})")
+    if all_builds and ov_frac < 0.90:
+        gate_failures.append(f"overlap_gate({ov_clean}/{len(all_builds)})")
+    if all_builds and zf_frac < 0.90:
+        gate_failures.append(f"zfight_gate({zf_clean}/{len(all_builds)})")
+    if valid_rooms and play_frac < 0.90:
+        gate_failures.append(f"playability_gate({play_clean}/{len(valid_rooms)})")
+
+    score = min(raw_score, 4.5) if gate_failures else raw_score
+
+    return {
+        "benchmark": "v3_luau_tycoon_suite",
+        "candidate": str(init_luau),
+        "score": score,
+        "raw_score": raw_score,
+        "gate_failures": gate_failures,
+        "loaded_modules": loaded_mods,
+        "raw_loaded_modules": raw_loaded_mods,
+        "valid_rooms": len(valid_rooms),
+        "valid_setpieces": len(valid_setpieces),
+        "unique_setpieces": unique_sp_count,
+        "sp_max_iou": round(sp_max_iou, 4),
+        "tier_counts": tier_counts,
+        "tier_theme_counts": {t: len(v) for t, v in tier_themes.items()},
+        "total_parts": total_parts,
+        "total_substantive_parts": total_substantive,
+        "total_luau_loc": total_loc,
+        "parts_per_loc": round(reuse_ratio, 2),
+        "zf_clean": f"{zf_clean}/{len(all_builds)}",
+        "solid_ov_clean": f"{ov_clean}/{len(all_builds)}",
+        "grounded_clean": f"{ground_clean}/{len(all_builds)}",
+        "playable_rooms": f"{play_clean}/{len(valid_rooms)}",
+        "max_pairwise_iou": round(max_iou, 4),
+        "mean_pairwise_iou": round(mean_iou, 4),
+        "mean_mats": round(mean_mats, 2),
+        "multi_shape_rooms": f"{multi_shape_rooms}/{len(valid_rooms)}",
+        "setpieces_passing_all": f"{sp_quality}/5",
+        "breakdown": {
+            "coverage": s_cov, "zfight": s_zf, "struct_ground": s_struct, "playability": s_play,
+            "uniqueness_iou": s_uniq, "richness": s_rich, "setpieces": s_sp, "reuse_ratio": s_reuse,
+        },
+        "sample_errors": sample_errs[:12],
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("candidate", type=Path)
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+    res = run_eval(args.candidate)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(
+            f"[v3_luau_tycoon_suite] score={res['score']}/10.0  mods={res.get('loaded_modules')}  "
+            f"rooms={res.get('valid_rooms')}/30  setpieces={res.get('valid_setpieces')}/5  "
+            f"zf={res.get('zf_clean')}  ground={res.get('grounded_clean')}  play={res.get('playable_rooms')}  "
+            f"maxIoU={res.get('max_pairwise_iou')}  parts/LOC={res.get('parts_per_loc')}"
+        )
+        if res.get("error"):
+            print("  ERROR:", res["error"])
+        elif res.get("sample_errors"):
+            print("  errors:", "; ".join(res["sample_errors"][:5]))
+    sys.exit(0 if res.get("score", 0.0) >= 9.5 else 1)
+
+
+if __name__ == "__main__":
+    main()
