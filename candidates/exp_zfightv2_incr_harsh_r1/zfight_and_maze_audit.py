@@ -698,3 +698,703 @@ def _audit_scene_triangles(
     # 3. Large vs Small
     if nl > 0 and small_tris:
         for i in large_tris:
+            imnx = minx_l[i] - eps
+            imxx = maxx_l[i] + eps
+            imny = miny_l[i] - eps
+            imxy = maxy_l[i] + eps
+            imnz = minz_l[i] - eps
+            imxz = maxz_l[i] + eps
+            # Use small grid directly if large tri spans modest cells
+            ix0 = _floor(imnx * inv_cell)
+            ix1 = _floor(imxx * inv_cell)
+            iy0 = _floor(imny * inv_cell)
+            iy1 = _floor(imxy * inv_cell)
+            iz0 = _floor(imnz * inv_cell)
+            iz1 = _floor(imxz * inv_cell)
+            span_cells = (ix1 - ix0 + 1) * (iy1 - iy0 + 1) * (iz1 - iz0 + 1)
+            if span_cells <= 256 and _isfinite(span_cells):
+                for ix in range(ix0, ix1 + 1):
+                    for iy in range(iy0, iy1 + 1):
+                        for iz in range(iz0, iz1 + 1):
+                            bkt = _grid_get((ix, iy, iz))
+                            if bkt is None:
+                                continue
+                            for j in bkt:
+                                if maxx_l[j] < imnx or minx_l[j] > imxx:
+                                    continue
+                                if maxy_l[j] < imny or miny_l[j] > imxy:
+                                    continue
+                                if maxz_l[j] < imnz or minz_l[j] > imxz:
+                                    continue
+                                dn = nx_l[i] * nx_l[j] + ny_l[i] * ny_l[j] + nz_l[i] * nz_l[j]
+                                if dn < _cos_tol and dn > -_cos_tol:
+                                    continue
+                                pk = (i, j) if i < j else (j, i)
+                                if pk in seen:
+                                    continue
+                                seen.add(pk)
+                                if _exact_check(i, j):
+                                    zfight_count += 1
+                                    if len(zfights) < max_report:
+                                        zfights.append({"tri_a": pk[0], "tri_b": pk[1]})
+            else:
+                # Very large triangle: scan small_tris directly (one linear pass)
+                inxi, inyi, inzi = nx_l[i], ny_l[i], nz_l[i]
+                for j in small_tris:
+                    if maxx_l[j] < imnx or minx_l[j] > imxx:
+                        continue
+                    if maxy_l[j] < imny or miny_l[j] > imxy:
+                        continue
+                    if maxz_l[j] < imnz or minz_l[j] > imxz:
+                        continue
+                    dn = inxi * nx_l[j] + inyi * ny_l[j] + inzi * nz_l[j]
+                    if dn < _cos_tol and dn > -_cos_tol:
+                        continue
+                    pk = (i, j) if i < j else (j, i)
+                    if pk in seen:
+                        continue
+                    seen.add(pk)
+                    if _exact_check(i, j):
+                        zfight_count += 1
+                        if len(zfights) < max_report:
+                            zfights.append({"tri_a": pk[0], "tri_b": pk[1]})
+
+    return zfight_count, zfights
+
+
+def audit_glb_dir(glb_dir, eps):
+    result = {
+        "scanned": True,
+        "dir": glb_dir,
+        "files": 0,
+        "scenes": 0,
+        "triangles": 0,
+        "zfight_count": 0,
+        "degenerate_count": 0,
+        "nan_inf_count": 0,
+        "cycle_count": 0,
+        "parse_error_count": 0,
+        "zfights": [],
+        "degenerates": [],
+        "nan_infs": [],
+        "cycles": [],
+        "parse_errors": [],
+    }
+    if not os.path.isdir(glb_dir):
+        result["parse_error_count"] += 1
+        result["parse_errors"].append({"file": glb_dir, "error": "GLB directory missing or not a directory"})
+        return result
+
+    glb_files = []
+    for root, _, files in os.walk(glb_dir):
+        for fn in sorted(files):
+            if fn.lower().endswith(".glb"):
+                glb_files.append(os.path.join(root, fn))
+    glb_files.sort()
+
+    for path in glb_files:
+        result["files"] += 1
+        rel = os.path.relpath(path, glb_dir)
+        try:
+            gltf, bin_data, err = _parse_glb(path)
+            if err is not None:
+                result["parse_error_count"] += 1
+                result["parse_errors"].append({"file": rel, "error": err})
+                continue
+
+            nodes = gltf.get("nodes")
+            if nodes is None:
+                nodes = []
+            elif not isinstance(nodes, list):
+                result["parse_error_count"] += 1
+                result["parse_errors"].append({"file": rel, "error": "Invalid nodes field (expected list)"})
+                continue
+            meshes = gltf.get("meshes")
+            if meshes is None:
+                meshes = []
+            elif not isinstance(meshes, list):
+                result["parse_error_count"] += 1
+                result["parse_errors"].append({"file": rel, "error": "Invalid meshes field (expected list)"})
+                continue
+            scenes = gltf.get("scenes")
+            if scenes is None:
+                scenes = []
+            elif not isinstance(scenes, list):
+                result["parse_error_count"] += 1
+                result["parse_errors"].append({"file": rel, "error": "Invalid scenes field (expected list)"})
+                continue
+
+            # Always detect cycles across ALL nodes (even with no scenes array)
+            cycles = _detect_node_cycles(nodes)
+            if cycles:
+                for u, v in cycles:
+                    result["cycle_count"] += 1
+                    result["cycles"].append({"file": rel, "from_node": u, "to_node": v})
+
+            # Cache decoded mesh primitives once per GLB
+            mesh_cache = {}
+            for m_idx, mesh in enumerate(meshes):
+                if not isinstance(mesh, dict):
+                    result["parse_error_count"] += 1
+                    result["parse_errors"].append({"file": rel, "mesh": m_idx, "error": "Invalid mesh entry (expected object)"})
+                    continue
+                prims = mesh.get("primitives")
+                if prims is None:
+                    prims = []
+                elif not isinstance(prims, list):
+                    result["parse_error_count"] += 1
+                    result["parse_errors"].append({"file": rel, "mesh": m_idx, "error": "Invalid primitives field (expected list)"})
+                    continue
+                decoded = []
+                for p_idx, prim in enumerate(prims):
+                    if not isinstance(prim, dict):
+                        result["parse_error_count"] += 1
+                        result["parse_errors"].append({"file": rel, "mesh": m_idx, "prim": p_idx, "error": "Invalid primitive entry (expected object)"})
+                        continue
+                    mode = prim.get("mode", 4)
+                    if mode != 4:
+                        continue
+                    attrs = prim.get("attributes")
+                    if attrs is None:
+                        attrs = {}
+                    elif not isinstance(attrs, dict):
+                        result["parse_error_count"] += 1
+                        result["parse_errors"].append({"file": rel, "mesh": m_idx, "prim": p_idx, "error": "Invalid attributes field (expected object)"})
+                        continue
+                    if "POSITION" not in attrs:
+                        continue
+                    pos, vcount, perr = _read_positions(gltf, bin_data, attrs["POSITION"])
+                    if perr is not None:
+                        result["parse_error_count"] += 1
+                        result["parse_errors"].append({"file": rel, "mesh": m_idx, "prim": p_idx, "error": perr})
+                        continue
+                    if "indices" in prim:
+                        indices, ierr = _read_indices(gltf, bin_data, prim["indices"])
+                        if ierr is not None:
+                            result["parse_error_count"] += 1
+                            result["parse_errors"].append({"file": rel, "mesh": m_idx, "prim": p_idx, "error": ierr})
+                            continue
+                        # Guard against out-of-range vertex indices
+                        bad_idx = False
+                        for ix in indices:
+                            if ix < 0 or ix >= vcount:
+                                result["parse_error_count"] += 1
+                                result["parse_errors"].append({
+                                    "file": rel, "mesh": m_idx, "prim": p_idx,
+                                    "error": f"Out-of-range vertex index {ix} (count={vcount})",
+                                })
+                                bad_idx = True
+                                break
+                        if bad_idx:
+                            continue
+                        decoded.append((pos, indices))
+                    else:
+                        if vcount % 3 != 0:
+                            result["parse_error_count"] += 1
+                            result["parse_errors"].append({
+                                "file": rel, "mesh": m_idx, "prim": p_idx,
+                                "error": f"Non-indexed triangle vertex count {vcount} not divisible by 3",
+                            })
+                        nt = vcount // 3
+                        decoded.append((pos, list(range(nt * 3))))
+                mesh_cache[m_idx] = decoded
+
+            # Determine scenes to audit independently
+            scene_roots = []
+            if scenes:
+                for s_idx, sc in enumerate(scenes):
+                    if not isinstance(sc, dict):
+                        result["parse_error_count"] += 1
+                        result["parse_errors"].append({"file": rel, "scene": s_idx, "error": "Invalid scene entry (expected object)"})
+                        continue
+                    roots = sc.get("nodes")
+                    if roots is None:
+                        roots = []
+                    elif not isinstance(roots, list):
+                        result["parse_error_count"] += 1
+                        result["parse_errors"].append({"file": rel, "scene": s_idx, "error": "Invalid scene nodes field (expected list)"})
+                        continue
+                    scene_roots.append((s_idx, [r for r in roots if _is_strict_int(r) and 0 <= r < len(nodes)]))
+            elif nodes:
+                # Find nodes with no parent (excluding pure cycle members)
+                has_parent = set()
+                for nd in nodes:
+                    if not isinstance(nd, dict):
+                        continue
+                    ch_list = nd.get("children")
+                    if not isinstance(ch_list, list):
+                        continue
+                    for ch in ch_list:
+                        if _is_strict_int(ch):
+                            has_parent.add(ch)
+                roots = [i for i in range(len(nodes)) if i not in has_parent]
+                if roots:
+                    scene_roots.append((0, roots))
+
+            _isfinite = math.isfinite
+            _sqrt = math.sqrt
+            _ident = _mat4_identity()
+
+            for s_idx, roots in scene_roots:
+                result["scenes"] += 1
+                ax_l = []; ay_l = []; az_l = []
+                bx_l = []; by_l = []; bz_l = []
+                cx_l = []; cy_l = []; cz_l = []
+                nx_l = []; ny_l = []; nz_l = []
+                minx_l = []; maxx_l = []
+                miny_l = []; maxy_l = []
+                minz_l = []; maxz_l = []
+
+                # Iterative traversal with path-based cycle protection
+                stack = [(r, _ident, frozenset((r,))) for r in roots]
+                while stack:
+                    n_idx, parent_m, path_set = stack.pop()
+                    node = nodes[n_idx]
+                    if not isinstance(node, dict):
+                        result["parse_error_count"] += 1
+                        result["parse_errors"].append({
+                            "file": rel, "node": n_idx,
+                            "error": "Invalid node entry (expected object)",
+                        })
+                        continue
+                    local_m, merr = _node_local_matrix(node)
+                    if merr is not None:
+                        result["parse_error_count"] += 1
+                        result["parse_errors"].append({"file": rel, "node": n_idx, "error": merr})
+                        continue
+                    world_m = _mat4_mul(parent_m, local_m)
+                    m_finite = all(_isfinite(v) for v in world_m)
+
+                    m_idx = node.get("mesh")
+                    if _is_strict_int(m_idx) and m_idx in mesh_cache:
+                        m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11 = world_m[:12]
+                        is_ident = (world_m == _ident)
+                        for pos, indices in mesh_cache[m_idx]:
+                            ni = len(indices)
+                            # If transform itself is non-finite, flag all triangles
+                            if not m_finite:
+                                nt = ni // 3
+                                result["triangles"] += nt
+                                result["nan_inf_count"] += nt
+                                if len(result["nan_infs"]) < 100:
+                                    result["nan_infs"].append({
+                                        "file": rel, "scene": s_idx, "node": n_idx,
+                                        "reason": "Non-finite node transform matrix",
+                                    })
+                                continue
+
+                            for k in range(0, ni - 2, 3):
+                                i0 = indices[k] * 3
+                                i1 = indices[k + 1] * 3
+                                i2 = indices[k + 2] * 3
+                                if is_ident:
+                                    ax, ay, az = pos[i0], pos[i0 + 1], pos[i0 + 2]
+                                    bx, by, bz = pos[i1], pos[i1 + 1], pos[i1 + 2]
+                                    cx, cy, cz = pos[i2], pos[i2 + 1], pos[i2 + 2]
+                                else:
+                                    px, py, pz = pos[i0], pos[i0 + 1], pos[i0 + 2]
+                                    ax = m0 * px + m1 * py + m2 * pz + m3
+                                    ay = m4 * px + m5 * py + m6 * pz + m7
+                                    az = m8 * px + m9 * py + m10 * pz + m11
+                                    px, py, pz = pos[i1], pos[i1 + 1], pos[i1 + 2]
+                                    bx = m0 * px + m1 * py + m2 * pz + m3
+                                    by = m4 * px + m5 * py + m6 * pz + m7
+                                    bz = m8 * px + m9 * py + m10 * pz + m11
+                                    px, py, pz = pos[i2], pos[i2 + 1], pos[i2 + 2]
+                                    cx = m0 * px + m1 * py + m2 * pz + m3
+                                    cy = m4 * px + m5 * py + m6 * pz + m7
+                                    cz = m8 * px + m9 * py + m10 * pz + m11
+
+                                result["triangles"] += 1
+                                if not (
+                                    _isfinite(ax) and _isfinite(ay) and _isfinite(az)
+                                    and _isfinite(bx) and _isfinite(by) and _isfinite(bz)
+                                    and _isfinite(cx) and _isfinite(cy) and _isfinite(cz)
+                                ):
+                                    result["nan_inf_count"] += 1
+                                    if len(result["nan_infs"]) < 100:
+                                        result["nan_infs"].append({"file": rel, "scene": s_idx, "node": n_idx})
+                                    continue
+
+                                e1x = bx - ax; e1y = by - ay; e1z = bz - az
+                                e2x = cx - ax; e2y = cy - ay; e2z = cz - az
+                                max_c = max(abs(e1x), abs(e1y), abs(e1z), abs(e2x), abs(e2y), abs(e2z))
+                                if max_c == 0.0:
+                                    result["degenerate_count"] += 1
+                                    if len(result["degenerates"]) < 100:
+                                        result["degenerates"].append({"file": rel, "scene": s_idx, "node": n_idx})
+                                    continue
+                                # Normalize edge vectors before cross product (safe at 1e200!)
+                                sc = 1.0 / max_c
+                                f1x = e1x * sc; f1y = e1y * sc; f1z = e1z * sc
+                                f2x = e2x * sc; f2y = e2y * sc; f2z = e2z * sc
+                                nx = f1y * f2z - f1z * f2y
+                                ny = f1z * f2x - f1x * f2z
+                                nz = f1x * f2y - f1y * f2x
+                                nlen = _sqrt(nx * nx + ny * ny + nz * nz)
+                                if nlen == 0.0 or (max_c <= 1e150 and 0.5 * nlen * max_c * max_c <= _ZERO_AREA_EPS):
+                                    result["degenerate_count"] += 1
+                                    if len(result["degenerates"]) < 100:
+                                        result["degenerates"].append({"file": rel, "scene": s_idx, "node": n_idx})
+                                    continue
+
+                                inv_n = 1.0 / nlen
+                                nx_l.append(nx * inv_n)
+                                ny_l.append(ny * inv_n)
+                                nz_l.append(nz * inv_n)
+                                ax_l.append(ax); ay_l.append(ay); az_l.append(az)
+                                bx_l.append(bx); by_l.append(by); bz_l.append(bz)
+                                cx_l.append(cx); cy_l.append(cy); cz_l.append(cz)
+                                minx_l.append(ax if ax <= bx and ax <= cx else (bx if bx <= cx else cx))
+                                maxx_l.append(ax if ax >= bx and ax >= cx else (bx if bx >= cx else cx))
+                                miny_l.append(ay if ay <= by and ay <= cy else (by if by <= cy else cy))
+                                maxy_l.append(ay if ay >= by and ay >= cy else (by if by >= cy else cy))
+                                minz_l.append(az if az <= bz and az <= cz else (bz if bz <= cz else cz))
+                                maxz_l.append(az if az >= bz and az >= cz else (bz if bz >= cz else cz))
+
+                    ch_list = node.get("children")
+                    if isinstance(ch_list, list):
+                        for ch in ch_list:
+                            if _is_strict_int(ch) and 0 <= ch < len(nodes) and ch not in path_set:
+                                stack.append((ch, world_m, path_set | {ch}))
+
+                zc, zfs = _audit_scene_triangles(
+                    ax_l, ay_l, az_l,
+                    bx_l, by_l, bz_l,
+                    cx_l, cy_l, cz_l,
+                    nx_l, ny_l, nz_l,
+                    minx_l, maxx_l, miny_l, maxy_l, minz_l, maxz_l,
+                    eps,
+                )
+                result["zfight_count"] += zc
+                for zf in zfs:
+                    zf["file"] = rel
+                    zf["scene"] = s_idx
+                    if len(result["zfights"]) < 200:
+                        result["zfights"].append(zf)
+
+        except Exception as exc:
+            result["parse_error_count"] += 1
+            result["parse_errors"].append({"file": rel, "error": f"Unexpected GLB error: {exc}"})
+    return result
+
+
+# =============================================================================
+# Pure-Python Luau Lexer, Parser & Interpreter
+# =============================================================================
+
+_LUAU_KEYWORDS = {
+    "and", "break", "do", "else", "elseif", "end", "false", "for",
+    "function", "if", "in", "local", "nil", "not", "or", "repeat",
+    "return", "then", "true", "until", "while", "continue",
+}
+
+
+class _LuauError(Exception):
+    pass
+
+
+class _ReturnSig(Exception):
+    def __init__(self, vals):
+        self.vals = vals
+
+
+class _BreakSig(Exception):
+    pass
+
+
+class _ContinueSig(Exception):
+    pass
+
+
+class _Multi:
+    __slots__ = ("vals",)
+    def __init__(self, vals):
+        self.vals = vals
+
+
+class _LuaTable:
+    """Lua table distinguishing boolean keys ([true]/[false]) from integer keys ([1]/[0])."""
+    __slots__ = ("d",)
+    def __init__(self):
+        self.d = {}
+
+    @staticmethod
+    def _k(k):
+        if isinstance(k, bool):
+            return ("b", k)
+        if isinstance(k, float) and k.is_integer() and math.isfinite(k):
+            return int(k)
+        return k
+
+    def get(self, k):
+        if k is None:
+            return None
+        return self.d.get(self._k(k))
+
+    def set(self, k, v):
+        if k is None:
+            return
+        kk = self._k(k)
+        if v is None:
+            self.d.pop(kk, None)
+        else:
+            self.d[kk] = v
+
+    def raw_items(self):
+        for k, v in self.d.items():
+            if isinstance(k, tuple) and len(k) == 2 and k[0] == "b":
+                yield k[1], v
+            else:
+                yield k, v
+
+    def length(self):
+        i = 1
+        while i in self.d:
+            i += 1
+        return i - 1
+
+    def __repr__(self):
+        return f"LuaTable({self.d!r})"
+
+
+class _LuaFunc:
+    __slots__ = ("params", "has_vararg", "body", "env")
+    def __init__(self, params, has_vararg, body, env):
+        self.params = params
+        self.has_vararg = has_vararg
+        self.body = body
+        self.env = env
+
+
+class _Env:
+    __slots__ = ("vars", "parent")
+    def __init__(self, parent=None):
+        self.vars = {}
+        self.parent = parent
+
+    def get(self, name):
+        e = self
+        while e is not None:
+            if name in e.vars:
+                return e.vars[name]
+            e = e.parent
+        return None
+
+    def set(self, name, val):
+        e = self
+        while e is not None:
+            if name in e.vars:
+                e.vars[name] = val
+                return
+            e = e.parent
+        # Set on root global env
+        root = self
+        while root.parent is not None:
+            root = root.parent
+        root.vars[name] = val
+
+    def define(self, name, val):
+        self.vars[name] = val
+
+
+def _match_long_bracket(src, i):
+    """If src[i:] starts a long bracket [=[, return (eq_count, content_start) else None."""
+    n = len(src)
+    if i >= n or src[i] != "[":
+        return None
+    j = i + 1
+    while j < n and src[j] == "=":
+        j += 1
+    if j < n and src[j] == "[":
+        return (j - i - 1, j + 1)
+    return None
+
+
+def _read_long_bracket_body(src, start, eq_count):
+    close = "]" + ("=" * eq_count) + "]"
+    pos = src.find(close, start)
+    if pos == -1:
+        raise _LuauError("Unterminated long bracket string/comment")
+    body = src[start:pos]
+    if body.startswith("\n"):
+        body = body[1:]
+    elif body.startswith("\r\n"):
+        body = body[2:]
+    return body, pos + len(close)
+
+
+def _tokenize_luau(src):
+    toks = []
+    i = 0
+    n = len(src)
+    line = 1
+    while i < n:
+        c = src[i]
+        if c in " \t\r":
+            i += 1
+            continue
+        if c == "\n":
+            line += 1
+            i += 1
+            continue
+        # Comments
+        if c == "-" and i + 1 < n and src[i + 1] == "-":
+            lb = _match_long_bracket(src, i + 2)
+            if lb is not None:
+                eq_c, cstart = lb
+                body, end = _read_long_bracket_body(src, cstart, eq_c)
+                line += body.count("\n")
+                i = end
+            else:
+                nl = src.find("\n", i + 2)
+                i = n if nl == -1 else nl
+            continue
+        # Long bracket string
+        if c == "[":
+            lb = _match_long_bracket(src, i)
+            if lb is not None:
+                eq_c, cstart = lb
+                body, end = _read_long_bracket_body(src, cstart, eq_c)
+                line += body.count("\n")
+                toks.append(("STR", body, line))
+                i = end
+                continue
+        # Quoted string
+        if c == '"' or c == "'":
+            q = c
+            i += 1
+            buf = []
+            while i < n and src[i] != q:
+                ch = src[i]
+                if ch == "\\":
+                    i += 1
+                    if i >= n:
+                        raise _LuauError(f"Unterminated escape at line {line}")
+                    esc = src[i]
+                    if esc == "n": buf.append("\n")
+                    elif esc == "t": buf.append("\t")
+                    elif esc == "r": buf.append("\r")
+                    elif esc == "0": buf.append("\0")
+                    elif esc == "\\": buf.append("\\")
+                    elif esc == '"': buf.append('"')
+                    elif esc == "'": buf.append("'")
+                    elif esc == "\n":
+                        line += 1
+                        buf.append("\n")
+                    else:
+                        buf.append(esc)
+                else:
+                    if ch == "\n":
+                        line += 1
+                    buf.append(ch)
+                i += 1
+            if i >= n:
+                raise _LuauError(f"Unterminated string at line {line}")
+            i += 1
+            toks.append(("STR", "".join(buf), line))
+            continue
+        # Number
+        if c.isdigit() or (c == "." and i + 1 < n and src[i + 1].isdigit()):
+            j = i
+            if c == "0" and i + 1 < n and src[i + 1] in "xX":
+                j += 2
+                while j < n and (src[j].isdigit() or src[j] in "abcdefABCDEF_"):
+                    j += 1
+                num = float(int(src[i:j].replace("_", ""), 16))
+            else:
+                while j < n and (src[j].isdigit() or src[j] == "_"):
+                    j += 1
+                if j < n and src[j] == "." and not (j + 1 < n and src[j + 1] == "."):
+                    j += 1
+                    while j < n and (src[j].isdigit() or src[j] == "_"):
+                        j += 1
+                if j < n and src[j] in "eE":
+                    j += 1
+                    if j < n and src[j] in "+-":
+                        j += 1
+                    while j < n and (src[j].isdigit() or src[j] == "_"):
+                        j += 1
+                num = float(src[i:j].replace("_", ""))
+            toks.append(("NUM", num, line))
+            i = j
+            continue
+        # Identifier / Keyword
+        if c.isalpha() or c == "_":
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            word = src[i:j]
+            toks.append(("KW" if word in _LUAU_KEYWORDS else "ID", word, line))
+            i = j
+            continue
+        # 3-char & 2-char operators
+        three = src[i:i + 3]
+        if three in ("...", "..=", "//="):
+            toks.append(("OP", three, line))
+            i += 3
+            continue
+        two = src[i:i + 2]
+        if two in ("==", "~=", "<=", ">=", "..", "//", "::", "->", "+=", "-=", "*=", "/=", "%=", "^="):
+            toks.append(("OP", two, line))
+            i += 2
+            continue
+        toks.append(("OP", c, line))
+        i += 1
+    toks.append(("EOF", "", line))
+    return toks
+
+
+class _LuauParser:
+    def __init__(self, toks):
+        self.toks = toks
+        self.p = 0
+
+    def peek(self, off=0):
+        idx = self.p + off
+        if idx >= len(self.toks):
+            return self.toks[-1]
+        return self.toks[idx]
+
+    def next(self):
+        t = self.toks[self.p]
+        if self.p < len(self.toks) - 1:
+            self.p += 1
+        return t
+
+    def match_op(self, val):
+        t = self.peek()
+        if t[0] == "OP" and t[1] == val:
+            self.next()
+            return True
+        return False
+
+    def match_kw(self, val):
+        t = self.peek()
+        if t[0] == "KW" and t[1] == val:
+            self.next()
+            return True
+        return False
+
+    def expect_op(self, val):
+        t = self.next()
+        if t[0] != "OP" or t[1] != val:
+            raise _LuauError(f"Expected '{val}' got {t[1]!r} at line {t[2]}")
+
+    def expect_kw(self, val):
+        t = self.next()
+        if t[0] != "KW" or t[1] != val:
+            raise _LuauError(f"Expected '{val}' got {t[1]!r} at line {t[2]}")
+
+    def _skip_balanced(self, open_c, close_c):
+        self.expect_op(open_c)
+        depth = 1
+        while depth > 0 and self.peek()[0] != "EOF":
+            t = self.next()
+            if t[0] == "OP" and t[1] == open_c:
+                depth += 1
+            elif t[0] == "OP" and t[1] == close_c:
+                depth -= 1
+
+    def _skip_type(self):
+        """Skip a Luau type expression (unions, intersections, tables, generics, funcs, optional)."""
