@@ -2997,3 +2997,603 @@ class _LuauVM:
             return _Multi([_untag_key(ntk), t.data[ntk]])
 
         def _pairs(args: List[Any]) -> _Multi:
+            return _Multi([_next, args[0], None])
+
+        def _tonumber(args: List[Any]) -> Any:
+            v = args[0] if args else None
+            if len(args) >= 2 and args[1] is not None:
+                base = int(_to_num(args[1]))
+                try:
+                    return float(int(str(v).strip(), base))
+                except ValueError:
+                    return None
+            if isinstance(v, bool) or v is None:
+                return None
+            if isinstance(v, (int, float)):
+                return float(v)
+            try:
+                return float(str(v).strip())
+            except ValueError:
+                return None
+
+        def _type(args: List[Any]) -> str:
+            v = args[0] if args else None
+            if v is None:
+                return "nil"
+            if isinstance(v, bool):
+                return "boolean"
+            if isinstance(v, (int, float)):
+                return "number"
+            if isinstance(v, str):
+                return "string"
+            if isinstance(v, _LuaTable):
+                return "table"
+            if isinstance(v, _LuaClosure) or callable(v):
+                return "function"
+            return "userdata"
+
+        def _select(args: List[Any]) -> Any:
+            if not args:
+                return None
+            idx = args[0]
+            rest = args[1:]
+            if idx == "#":
+                return float(len(rest))
+            k = int(_to_num(idx))
+            if k < 0:
+                k = len(rest) + 1 + k
+            if k < 1 or k > len(rest):
+                return _Multi([])
+            return _Multi(rest[k - 1:])
+
+        def _pcall(args: List[Any]) -> _Multi:
+            fn = args[0]
+            try:
+                res = self._call(fn, args[1:])
+                return _Multi([True] + _expand_vals(res))
+            except Exception as exc:
+                return _Multi([False, str(exc)])
+
+        def _assert(args: List[Any]) -> _Multi:
+            if not args or not _is_truthy(args[0]):
+                msg = _lua_tostring(args[1]) if len(args) >= 2 else "assertion failed!"
+                raise _LuauError(msg)
+            return _Multi(args)
+
+        def _setmetatable(args: List[Any]) -> Any:
+            t, mt_val = args[0], args[1] if len(args) >= 2 else None
+            if isinstance(t, _LuaTable):
+                t.mt = mt_val if isinstance(mt_val, _LuaTable) else None
+            return t
+
+        env.define("ipairs", _ipairs)
+        env.define("pairs", _pairs)
+        env.define("next", _next)
+        env.define("tonumber", _tonumber)
+        env.define("tostring", lambda args: _lua_tostring(args[0]) if args else "nil")
+        env.define("type", _type)
+        env.define("typeof", _type)
+        env.define("select", _select)
+        env.define("pcall", _pcall)
+        env.define("xpcall", _pcall)
+        env.define("assert", _assert)
+        env.define("error", lambda args: (_ for _ in ()).throw(_LuauError(_lua_tostring(args[0]) if args else "error")))
+        env.define("rawget", lambda args: args[0].data.get(_lkey(args[1])) if isinstance(args[0], _LuaTable) else None)
+        env.define("rawset", lambda args: (args[0].set(args[1], args[2]), args[0])[1] if isinstance(args[0], _LuaTable) else None)
+        env.define("rawequal", lambda args: _lua_eq(args[0], args[1]))
+        env.define("rawlen", lambda args: float(args[0].array_len()) if isinstance(args[0], _LuaTable) else float(len(str(args[0]))))
+        env.define("setmetatable", _setmetatable)
+        env.define("getmetatable", lambda args: args[0].mt if isinstance(args[0], _LuaTable) else None)
+        env.define("print", lambda args: None)
+        env.define("warn", lambda args: None)
+        return env
+
+    def _call(self, fn: Any, args: List[Any]) -> Any:
+        fn = _first_val(fn)
+        if callable(fn):
+            return fn(args)
+        if isinstance(fn, _LuaClosure):
+            c_env = _LuaEnv(fn.env)
+            for i, p in enumerate(fn.params):
+                c_env.define(p, args[i] if i < len(args) else None)
+            if fn.has_vararg:
+                c_env.vars["..."] = args[len(fn.params):]
+            try:
+                self._exec_block(fn.body, c_env)
+            except _ReturnSignal as rs:
+                if not rs.values:
+                    return None
+                if len(rs.values) == 1:
+                    return rs.values[0]
+                return _Multi(rs.values)
+            return None
+        raise _LuauError(f"Attempt to call non-function ({type(fn).__name__})")
+
+    def _eval_expr_list(self, exprs: List[Any], env: _LuaEnv) -> List[Any]:
+        if not exprs:
+            return []
+        out: List[Any] = []
+        for i in range(len(exprs) - 1):
+            out.append(_first_val(self._eval(exprs[i], env)))
+        out.extend(_expand_vals(self._eval(exprs[-1], env)))
+        return out
+
+    def _assign_target(self, target: Any, val: Any, env: _LuaEnv) -> None:
+        kind = target[0]
+        val = _first_val(val)
+        if kind == "var":
+            env.set_existing(target[1], val)
+        elif kind == "index":
+            obj = _first_val(self._eval(target[1], env))
+            key = _first_val(self._eval(target[2], env))
+            if not isinstance(obj, _LuaTable):
+                raise _LuauError("Attempt to index non-table")
+            obj.set(key, val)
+        else:
+            raise _LuauError(f"Invalid assignment target: {kind}")
+
+    def _eval_binop(self, op: str, lv: Any, rv: Any) -> Any:
+        lv = _first_val(lv)
+        rv = _first_val(rv)
+        if op == "+":
+            return _to_num(lv) + _to_num(rv)
+        if op == "-":
+            return _to_num(lv) - _to_num(rv)
+        if op == "*":
+            return _to_num(lv) * _to_num(rv)
+        if op == "/":
+            return _safe_div(_to_num(lv), _to_num(rv))
+        if op == "//":
+            return _safe_idiv(_to_num(lv), _to_num(rv))
+        if op == "%":
+            return _safe_mod(_to_num(lv), _to_num(rv))
+        if op == "^":
+            return _safe_pow(_to_num(lv), _to_num(rv))
+        if op == "..":
+            return _lua_tostring(lv) + _lua_tostring(rv)
+        if op == "==":
+            return _lua_eq(lv, rv)
+        if op == "~=":
+            return not _lua_eq(lv, rv)
+        if op == "<":
+            return _lua_lt(lv, rv)
+        if op == ">":
+            return _lua_lt(rv, lv)
+        if op == "<=":
+            return _lua_lt(lv, rv) or _lua_eq(lv, rv)
+        if op == ">=":
+            return _lua_lt(rv, lv) or _lua_eq(lv, rv)
+        raise _LuauError(f"Unknown binary op: {op}")
+
+    def _eval(self, node: Any, env: _LuaEnv) -> Any:
+        self._tick()
+        kind = node[0]
+        if kind == "lit":
+            return node[1]
+        if kind == "var":
+            return env.get(node[1])
+        if kind == "vararg":
+            e: Optional[_LuaEnv] = env
+            while e is not None:
+                if "..." in e.vars:
+                    return _Multi(e.vars["..."])
+                e = e.parent
+            return _Multi([])
+        if kind == "paren":
+            return _first_val(self._eval(node[1], env))
+        if kind == "un":
+            op = node[1]
+            v = _first_val(self._eval(node[2], env))
+            if op == "-":
+                return -_to_num(v)
+            if op == "not":
+                return not _is_truthy(v)
+            if op == "#":
+                if isinstance(v, _LuaTable):
+                    return float(v.array_len())
+                if isinstance(v, str):
+                    return float(len(v))
+                raise _LuauError("Attempt to get length of invalid type")
+        if kind == "bin":
+            op = node[1]
+            if op == "and":
+                lv = _first_val(self._eval(node[2], env))
+                if not _is_truthy(lv):
+                    return lv
+                return self._eval(node[3], env)
+            if op == "or":
+                lv = _first_val(self._eval(node[2], env))
+                if _is_truthy(lv):
+                    return lv
+                return self._eval(node[3], env)
+            lv = self._eval(node[2], env)
+            rv = self._eval(node[3], env)
+            return self._eval_binop(op, lv, rv)
+        if kind == "index":
+            obj = _first_val(self._eval(node[1], env))
+            key = _first_val(self._eval(node[2], env))
+            if isinstance(obj, _LuaTable):
+                return obj.get(key)
+            if isinstance(obj, str):
+                s_tbl = self.globals.get("string")
+                if isinstance(s_tbl, _LuaTable):
+                    return s_tbl.get(key)
+            raise _LuauError(f"Attempt to index {type(obj).__name__}")
+        if kind == "call":
+            fn = _first_val(self._eval(node[1], env))
+            args = self._eval_expr_list(node[2], env)
+            return self._call(fn, args)
+        if kind == "method_call":
+            obj = _first_val(self._eval(node[1], env))
+            mname = node[2]
+            if isinstance(obj, _LuaTable):
+                fn = obj.get(mname)
+            elif isinstance(obj, str):
+                s_tbl = self.globals.get("string")
+                fn = s_tbl.get(mname) if isinstance(s_tbl, _LuaTable) else None
+            else:
+                raise _LuauError(f"Attempt to call method on {type(obj).__name__}")
+            args = [obj] + self._eval_expr_list(node[3], env)
+            return self._call(fn, args)
+        if kind == "func":
+            return _LuaClosure(node[1], node[2], node[3], env)
+        if kind == "table":
+            tbl = _LuaTable()
+            entries = node[1]
+            arr_i = 1
+            for idx_e, (k_expr, v_expr) in enumerate(entries):
+                if k_expr is None:
+                    if idx_e == len(entries) - 1:
+                        vals = _expand_vals(self._eval(v_expr, env))
+                        for vv in vals:
+                            tbl.set(arr_i, vv)
+                            arr_i += 1
+                    else:
+                        val = _first_val(self._eval(v_expr, env))
+                        tbl.set(arr_i, val)
+                        arr_i += 1
+                else:
+                    k = _first_val(self._eval(k_expr, env))
+                    v = _first_val(self._eval(v_expr, env))
+                    tbl.set(k, v)
+            return tbl
+        if kind == "if_expr":
+            if _is_truthy(self._eval(node[1], env)):
+                return self._eval(node[2], env)
+            for ec, ev in node[3]:
+                if _is_truthy(self._eval(ec, env)):
+                    return self._eval(ev, env)
+            return self._eval(node[4], env)
+        raise _LuauError(f"Unknown expr node: {kind}")
+
+    def _exec_block(self, stmts: List[Any], env: _LuaEnv) -> None:
+        for st in stmts:
+            self._tick()
+            kind = st[0]
+            if kind == "nop":
+                continue
+            elif kind == "local":
+                names, exprs = st[1], st[2]
+                vals = self._eval_expr_list(exprs, env)
+                for i, nm in enumerate(names):
+                    env.define(nm, vals[i] if i < len(vals) else None)
+            elif kind == "local_func":
+                name, fnode = st[1], st[2]
+                env.define(name, None)
+                env.define(name, _LuaClosure(fnode[1], fnode[2], fnode[3], env))
+            elif kind == "func_def":
+                parts, fnode = st[1], st[2]
+                closure = _LuaClosure(fnode[1], fnode[2], fnode[3], env)
+                if len(parts) == 1:
+                    env.set_existing(parts[0], closure)
+                else:
+                    cur = env.get(parts[0])
+                    for p in parts[1:-1]:
+                        if not isinstance(cur, _LuaTable):
+                            raise _LuauError(f"Cannot index {p}")
+                        cur = cur.get(p)
+                    if not isinstance(cur, _LuaTable):
+                        raise _LuauError(f"Cannot assign method/field {parts[-1]}")
+                    cur.set(parts[-1], closure)
+            elif kind == "assign":
+                targets, rhs_exprs = st[1], st[2]
+                vals = self._eval_expr_list(rhs_exprs, env)
+                for i, tgt in enumerate(targets):
+                    self._assign_target(tgt, vals[i] if i < len(vals) else None, env)
+            elif kind == "aug_assign":
+                tgt, op, rhs = st[1], st[2], st[3]
+                cur = self._eval(tgt, env)
+                rv = self._eval(rhs, env)
+                base_op = op[:-1]
+                self._assign_target(tgt, self._eval_binop(base_op, cur, rv), env)
+            elif kind == "expr_stmt":
+                self._eval(st[1], env)
+            elif kind == "if":
+                ran = False
+                for cond, body in st[1]:
+                    if _is_truthy(self._eval(cond, env)):
+                        self._exec_block(body, _LuaEnv(env))
+                        ran = True
+                        break
+                if not ran and st[2]:
+                    self._exec_block(st[2], _LuaEnv(env))
+            elif kind == "do":
+                self._exec_block(st[1], _LuaEnv(env))
+            elif kind == "while":
+                while _is_truthy(self._eval(st[1], env)):
+                    try:
+                        self._exec_block(st[2], _LuaEnv(env))
+                    except _ContinueSignal:
+                        continue
+                    except _BreakSignal:
+                        break
+            elif kind == "repeat":
+                while True:
+                    sub = _LuaEnv(env)
+                    try:
+                        self._exec_block(st[1], sub)
+                    except _ContinueSignal:
+                        pass
+                    except _BreakSignal:
+                        break
+                    if _is_truthy(self._eval(st[2], sub)):
+                        break
+            elif kind == "for_num":
+                var, s_e, e_e, st_e, body = st[1], st[2], st[3], st[4], st[5]
+                cur = _to_num(self._eval(s_e, env))
+                limit = _to_num(self._eval(e_e, env))
+                step = _to_num(self._eval(st_e, env))
+                if step == 0.0:
+                    raise _LuauError("For loop step cannot be zero")
+                while (step > 0 and cur <= limit) or (step < 0 and cur >= limit):
+                    sub = _LuaEnv(env)
+                    sub.define(var, cur)
+                    try:
+                        self._exec_block(body, sub)
+                    except _ContinueSignal:
+                        pass
+                    except _BreakSignal:
+                        break
+                    cur += step
+            elif kind == "for_in":
+                names, iters, body = st[1], st[2], st[3]
+                ivals = self._eval_expr_list(iters, env)
+                fn = ivals[0] if len(ivals) >= 1 else None
+                state = ivals[1] if len(ivals) >= 2 else None
+                ctrl = ivals[2] if len(ivals) >= 3 else None
+                while True:
+                    self._tick()
+                    res = _expand_vals(self._call(fn, [state, ctrl]))
+                    if not res or res[0] is None:
+                        break
+                    ctrl = res[0]
+                    sub = _LuaEnv(env)
+                    for i, nm in enumerate(names):
+                        sub.define(nm, res[i] if i < len(res) else None)
+                    try:
+                        self._exec_block(body, sub)
+                    except _ContinueSignal:
+                        pass
+                    except _BreakSignal:
+                        break
+            elif kind == "return":
+                vals = self._eval_expr_list(st[1], env)
+                raise _ReturnSignal(vals)
+            elif kind == "break":
+                raise _BreakSignal()
+            elif kind == "continue":
+                raise _ContinueSignal()
+
+    def run(self, src: str) -> Any:
+        tokens = _lex_luau(src)
+        parser = _LuauParser(tokens)
+        stmts = parser.parse_block()
+        if parser.peek()[0] != "EOF":
+            raise _LuauError(f"Unexpected trailing token: {parser.peek()}")
+        try:
+            self._exec_block(stmts, self.globals)
+        except _ReturnSignal as rs:
+            return rs.values[0] if rs.values else None
+        return None
+
+
+def _lua_pattern_to_regex(pat: str) -> str:
+    """Convert basic Lua pattern classes to Python regex."""
+    out: List[str] = []
+    i = 0
+    n = len(pat)
+    cls_map = {
+        "a": "A-Za-z", "d": "0-9", "w": "A-Za-z0-9_", "s": r"\s",
+        "l": "a-z", "u": "A-Z", "A": "^A-Za-z", "D": "^0-9",
+        "W": "^A-Za-z0-9_", "S": r"\S",
+    }
+    while i < n:
+        c = pat[i]
+        if c == "%" and i + 1 < n:
+            nxt = pat[i + 1]
+            if nxt in cls_map:
+                out.append(f"[{cls_map[nxt]}]")
+            else:
+                out.append(re.escape(nxt))
+            i += 2
+        elif c == "-":
+            # Lua lazy quantifier when following a quantified atom
+            if out and out[-1] in ("*", "+", "?", "]", "."):
+                out.append("*?")
+            else:
+                out.append(re.escape(c))
+            i += 1
+        elif c in (".", "*", "+", "?", "^", "$", "(", ")", "[", "]"):
+            out.append(c)
+            i += 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    return "".join(out)
+
+
+# ---------------------------------------------------------------------------
+# Luau Block Preset Audit
+# ---------------------------------------------------------------------------
+
+def _extract_vec3(val: Any, default: Tuple[float, float, float]) -> Tuple[Tuple[float, float, float], bool]:
+    """Extract (x, y, z) from a Lua table (array or {x,y,z}/{X,Y,Z}). Returns (vec, ok)."""
+    if val is None:
+        return (default, True)
+    if isinstance(val, _LuaTable):
+        x = val.get(1)
+        if x is None:
+            x = val.get("x")
+        if x is None:
+            x = val.get("X")
+        y = val.get(2)
+        if y is None:
+            y = val.get("y")
+        if y is None:
+            y = val.get("Y")
+        z = val.get(3)
+        if z is None:
+            z = val.get("z")
+        if z is None:
+            z = val.get("Z")
+        if x is None and y is None and z is None:
+            return (default, True)
+        try:
+            fx = float(x) if x is not None else 0.0
+            fy = float(y) if y is not None else 0.0
+            fz = float(z) if z is not None else 0.0
+            if isinstance(x, bool) or isinstance(y, bool) or isinstance(z, bool):
+                return (default, False)
+            return ((fx, fy, fz), True)
+        except (TypeError, ValueError):
+            return (default, False)
+    return (default, False)
+
+
+def _lookup_alias(tbl: _LuaTable, keys: Tuple[str, ...]) -> Any:
+    """Explicit None-check lookup (NEVER falsy `or`!)."""
+    for k in keys:
+        v = tbl.get(k)
+        if v is not None:
+            return v
+    return None
+
+
+def _euler_deg_to_mat3(rx: float, ry: float, rz: float) -> Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]:
+    """Build 3x3 rotation matrix from Euler degrees (XYZ intrinsic / Roblox style)."""
+    ax = math.radians(rx)
+    ay = math.radians(ry)
+    az = math.radians(rz)
+    cx, sx = math.cos(ax), math.sin(ax)
+    cy, sy = math.cos(ay), math.sin(ay)
+    cz, sz = math.cos(az), math.sin(az)
+    # R = Rx * Ry * Rz
+    return (
+        (cy * cz, -cy * sz, sy),
+        (cx * sz + sx * sy * cz, cx * cz - sx * sy * sz, -sx * cy),
+        (sx * sz - cx * sy * cz, sx * cz + cx * sy * sz, cx * cy),
+    )
+
+
+def _mat3_mul_vec(
+    m: Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]],
+    x: float, y: float, z: float,
+) -> Tuple[float, float, float]:
+    return (
+        m[0][0] * x + m[0][1] * y + m[0][2] * z,
+        m[1][0] * x + m[1][1] * y + m[1][2] * z,
+        m[2][0] * x + m[2][1] * y + m[2][2] * z,
+    )
+
+
+def _block_faces(
+    part_idx: int,
+    pos: Tuple[float, float, float],
+    size: Tuple[float, float, float],
+    rot: Tuple[float, float, float],
+) -> List[Tuple[int, Tuple[float, float, float], List[Tuple[float, float, float]], float, float, float, float, float, float]]:
+    """Return 6 oriented faces for a Block part.
+
+    Each face: (part_idx, unit_normal, [v0,v1,v2,v3], xmin, xmax, ymin, ymax, zmin, zmax).
+    """
+    px, py, pz = pos
+    hx, hy, hz = 0.5 * size[0], 0.5 * size[1], 0.5 * size[2]
+    rm = _euler_deg_to_mat3(rot[0], rot[1], rot[2])
+
+    local_faces = (
+        ((1.0, 0.0, 0.0), ((hx, -hy, -hz), (hx, hy, -hz), (hx, hy, hz), (hx, -hy, hz))),
+        ((-1.0, 0.0, 0.0), ((-hx, -hy, hz), (-hx, hy, hz), (-hx, hy, -hz), (-hx, -hy, -hz))),
+        ((0.0, 1.0, 0.0), ((-hx, hy, -hz), (-hx, hy, hz), (hx, hy, hz), (hx, hy, -hz))),
+        ((0.0, -1.0, 0.0), ((-hx, -hy, hz), (-hx, -hy, -hz), (hx, -hy, -hz), (hx, -hy, hz))),
+        ((0.0, 0.0, 1.0), ((-hx, -hy, hz), (hx, -hy, hz), (hx, hy, hz), (-hx, hy, hz))),
+        ((0.0, 0.0, -1.0), ((hx, -hy, -hz), (-hx, -hy, -hz), (-hx, hy, -hz), (hx, hy, -hz))),
+    )
+    out = []
+    for ln, lverts in local_faces:
+        wn = _mat3_mul_vec(rm, ln[0], ln[1], ln[2])
+        wverts = []
+        xs = []
+        ys = []
+        zs = []
+        for vx, vy, vz in lverts:
+            rv = _mat3_mul_vec(rm, vx, vy, vz)
+            wx, wy, wz = px + rv[0], py + rv[1], pz + rv[2]
+            wverts.append((wx, wy, wz))
+            xs.append(wx)
+            ys.append(wy)
+            zs.append(wz)
+        out.append((part_idx, wn, wverts, min(xs), max(xs), min(ys), max(ys), min(zs), max(zs)))
+    return out
+
+
+def _faces_overlap_area(
+    fa: Tuple[int, Tuple[float, float, float], List[Tuple[float, float, float]], float, float, float, float, float, float],
+    fb: Tuple[int, Tuple[float, float, float], List[Tuple[float, float, float]], float, float, float, float, float, float],
+    eps: float,
+) -> bool:
+    if fa[0] == fb[0]:
+        return False
+    na = fa[1]
+    nb = fb[1]
+    dot = na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2]
+    if abs(dot) < COS_COPLANAR_MAX_ANGLE:
+        return False
+    va = fa[2]
+    vb = fb[2]
+    a0 = va[0]
+    for pt in vb:
+        if abs(_safe_plane_dist(na, a0, pt)) > eps:
+            return False
+
+    # Project onto dominant axis of na
+    ax, ay, az = abs(na[0]), abs(na[1]), abs(na[2])
+    if ax >= ay and ax >= az:
+        pa = [(v[1], v[2]) for v in va]
+        pb = [(v[1], v[2]) for v in vb]
+    elif ay >= az:
+        pa = [(v[0], v[2]) for v in va]
+        pb = [(v[0], v[2]) for v in vb]
+    else:
+        pa = [(v[0], v[1]) for v in va]
+        pb = [(v[0], v[1]) for v in vb]
+
+    clipped = _clip_convex_poly_2d(pb, pa)
+    if len(clipped) < 3:
+        return False
+    return _poly_area_2d(clipped) > BLOCK_FACE_AREA_EPS
+
+
+def _audit_preset_table(preset: _LuaTable, eps: float, stats: Dict[str, int]) -> None:
+    parts_tbl = _lookup_alias(preset, ("parts", "Parts"))
+    if not isinstance(parts_tbl, _LuaTable):
+        return
+
+    faces: List[Tuple[int, Tuple[float, float, float], List[Tuple[float, float, float]], float, float, float, float, float, float]] = []
+    # Iterate ALL entries (BOTH array indices AND dict/hash entries!)
+    all_parts = parts_tbl.iter_all_values()
+    for p_idx, part in enumerate(all_parts):
+        if not isinstance(part, _LuaTable):
+            continue
+        stats["parts_checked"] += 1
+
+        pos_raw = _lookup_alias(part, POS_ALIAS_KEYS)
