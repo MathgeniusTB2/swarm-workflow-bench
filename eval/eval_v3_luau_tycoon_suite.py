@@ -1398,3 +1398,653 @@ class _SuiteVM:
             raise _LuauError(f"Cyclic require: {path.name}")
         self.loading.add(path)
         src = path.read_text(encoding="utf-8")
+        ast_block = _Parser(_tokenize(src)).parse_block()
+        env = self._make_globals(path)
+        res = None
+        try:
+            self._exec_block(ast_block, env)
+        except _ReturnSig as rs:
+            res = rs.vals[0] if rs.vals else None
+        self.loading.remove(path)
+        self.loaded[path] = res
+        self.loaded_files.append(path)
+        return res
+
+    def _truthy(self, v):
+        return v is not None and v is not False
+
+    @staticmethod
+    def _lua_str(v) -> str:
+        if v is None:
+            return "nil"
+        if v is True:
+            return "true"
+        if v is False:
+            return "false"
+        return str(v)
+
+    @staticmethod
+    def _first(v):
+        if isinstance(v, tuple):
+            return v[0] if v else None
+        return v
+
+    def _exec_block(self, stmts, env: _Env):
+        for st in stmts:
+            self.steps += 1
+            if self.steps > self.max_steps:
+                raise _LuauError("Luau step budget exceeded")
+            tag = st[0]
+            if tag == "local":
+                _, names, exprs = st
+                vals = self._eval_list(exprs, env)
+                for i, nm in enumerate(names):
+                    env.vars[nm] = vals[i] if i < len(vals) else None
+            elif tag == "local_func":
+                _, name, params, body = st
+                env.vars[name] = None
+                env.vars[name] = self._make_fn(params, body, env)
+            elif tag == "func_def":
+                _, parts, params, body = st
+                fn = self._make_fn(params, body, env)
+                if len(parts) == 1:
+                    env.set_existing(parts[0], fn)
+                else:
+                    obj = env.get(parts[0])
+                    for p in parts[1:-1]:
+                        obj = obj.get_with_mt(p) if isinstance(obj, _LuauTable) else obj[p]
+                    obj[parts[-1]] = fn
+            elif tag == "assign":
+                _, lhs, rhs = st
+                vals = self._eval_list(rhs, env)
+                for i, target in enumerate(lhs):
+                    val = vals[i] if i < len(vals) else None
+                    self._assign_target(target, val, env)
+            elif tag == "aug_assign":
+                _, target, op, rhs = st
+                tt = target[0]
+                if tt == "var":
+                    cur = env.get(target[1])
+                    def _setter(nv, _nm=target[1]):
+                        env.set_existing(_nm, nv)
+                elif tt == "attr":
+                    obj = self._first(self._eval(target[1], env))
+                    attr_name = target[2]
+                    if isinstance(obj, _LuauTable):
+                        cur = obj.get_with_mt(attr_name)
+                    elif isinstance(obj, str):
+                        cur = self._string_lib.raw_get(attr_name)
+                    else:
+                        cur = getattr(obj, attr_name)
+                    def _setter(nv, _obj=obj, _k=attr_name):
+                        _obj[_k] = nv
+                elif tt == "index":
+                    obj = self._first(self._eval(target[1], env))
+                    key = self._first(self._eval(target[2], env))
+                    cur = obj.get_with_mt(key) if isinstance(obj, _LuauTable) else obj.get(key)
+                    def _setter(nv, _obj=obj, _k=key):
+                        _obj[_k] = nv
+                else:
+                    raise _LuauError(f"Invalid aug_assign target {tt}")
+                rv = self._first(self._eval(rhs, env))
+                if op == "+": nv = cur + rv
+                elif op == "-": nv = cur - rv
+                elif op == "*": nv = cur * rv
+                elif op == "/": nv = cur / rv
+                elif op == "//": nv = math.floor(cur / rv)
+                elif op == "%": nv = cur - math.floor(cur / rv) * rv
+                elif op == "^": nv = cur ** rv
+                elif op == "..": nv = f"{self._lua_str(cur)}{self._lua_str(rv)}"
+                else: raise _LuauError(f"Unknown compound operator {op}=")
+                _setter(nv)
+            elif tag == "return":
+                raise _ReturnSig(self._eval_list(st[1], env))
+            elif tag == "if":
+                _, branches, else_b = st
+                done = False
+                for cond, blk in branches:
+                    if self._truthy(self._first(self._eval(cond, env))):
+                        self._exec_block(blk, _Env(env))
+                        done = True
+                        break
+                if not done and else_b:
+                    self._exec_block(else_b, _Env(env))
+            elif tag == "for_num":
+                _, nm, s_e, e_e, st_e, body = st
+                sv = self._first(self._eval(s_e, env))
+                ev = self._first(self._eval(e_e, env))
+                stv = self._first(self._eval(st_e, env))
+                cur = sv
+                try:
+                    while (cur <= ev if stv > 0 else cur >= ev):
+                        le = _Env(env, {nm: cur})
+                        try:
+                            self._exec_block(body, le)
+                        except _ContinueSig:
+                            pass
+                        cur += stv
+                except _BreakSig:
+                    pass
+            elif tag == "for_in":
+                _, names, it_exprs, body = st
+                it_vals = self._eval_list(it_exprs, env)
+                it_fn = it_vals[0] if len(it_vals) > 0 else None
+                state = it_vals[1] if len(it_vals) > 1 else None
+                ctrl = it_vals[2] if len(it_vals) > 2 else None
+                try:
+                    if callable(it_fn):
+                        while True:
+                            self.steps += 1
+                            if self.steps > self.max_steps:
+                                raise _LuauError("Luau step budget exceeded")
+                            res = it_fn(state, ctrl)
+                            res_t = res if isinstance(res, tuple) else (res,)
+                            if not res_t or res_t[0] is None:
+                                break
+                            ctrl = res_t[0]
+                            le = _Env(env, {nm: (res_t[i] if i < len(res_t) else None) for i, nm in enumerate(names)})
+                            try:
+                                self._exec_block(body, le)
+                            except _ContinueSig:
+                                pass
+                    else:
+                        for item in it_fn:
+                            vals = item if isinstance(item, tuple) else (item,)
+                            le = _Env(env, {nm: (vals[i] if i < len(vals) else None) for i, nm in enumerate(names)})
+                            try:
+                                self._exec_block(body, le)
+                            except _ContinueSig:
+                                pass
+                except _BreakSig:
+                    pass
+            elif tag == "while":
+                _, cond, body = st
+                try:
+                    while self._truthy(self._first(self._eval(cond, env))):
+                        try:
+                            self._exec_block(body, _Env(env))
+                        except _ContinueSig:
+                            pass
+                except _BreakSig:
+                    pass
+            elif tag == "repeat":
+                _, body, cond = st
+                try:
+                    while True:
+                        le = _Env(env)
+                        try:
+                            self._exec_block(body, le)
+                        except _ContinueSig:
+                            pass
+                        if self._truthy(self._first(self._eval(cond, le))):
+                            break
+                except _BreakSig:
+                    pass
+            elif tag == "break":
+                raise _BreakSig()
+            elif tag == "continue":
+                raise _ContinueSig()
+            elif tag == "do":
+                self._exec_block(st[1], _Env(env))
+            elif tag == "expr_stmt":
+                self._eval(st[1], env)
+
+    def _assign_target(self, target, val, env):
+        t = target[0]
+        if t == "var":
+            env.set_existing(target[1], val)
+        elif t == "attr":
+            self._eval(target[1], env)[target[2]] = val
+        elif t == "index":
+            self._eval(target[1], env)[self._eval(target[2], env)] = val
+
+    def _make_fn(self, params, body, closure_env):
+        def _fn(*args):
+            fe = _Env(closure_env)
+            va = []
+            for i, p in enumerate(params):
+                if p == "...":
+                    va = list(args[i:])
+                    break
+                fe.vars[p] = args[i] if i < len(args) else None
+            fe.vars["..."] = va
+            try:
+                self._exec_block(body, fe)
+            except _ReturnSig as rs:
+                if not rs.vals:
+                    return None
+                return rs.vals[0] if len(rs.vals) == 1 else tuple(rs.vals)
+            return None
+        return _fn
+
+    def _eval_list(self, exprs, env):
+        out = []
+        for idx, e in enumerate(exprs):
+            if e[0] == "varargs":
+                va = env.get("...") or []
+                out.extend(va if idx == len(exprs) - 1 else ([va[0]] if va else [None]))
+            else:
+                v = self._eval(e, env)
+                if idx == len(exprs) - 1 and isinstance(v, tuple):
+                    out.extend(v)
+                else:
+                    out.append(v[0] if isinstance(v, tuple) else v)
+        return out
+
+    def _eval(self, node, env):
+        tag = node[0]
+        if tag in ("num", "str", "lit"):
+            return node[1]
+        if tag == "var":
+            return env.get(node[1])
+        if tag == "varargs":
+            va = env.get("...") or []
+            return va[0] if va else None
+        if tag == "func":
+            return self._make_fn(node[1], node[2], env)
+        if tag == "paren":
+            return self._first(self._eval(node[1], env))
+        if tag == "if_expr":
+            _, c, t, elifs, e = node
+            if self._truthy(self._first(self._eval(c, env))):
+                return self._eval(t, env)
+            for ec, et in elifs:
+                if self._truthy(self._first(self._eval(ec, env))):
+                    return self._eval(et, env)
+            return self._eval(e, env)
+        if tag == "table":
+            tb = _LuauTable()
+            ai = 1
+            fields = node[1]
+            for idx_f, f in enumerate(fields):
+                if f[0] == "arr":
+                    v = self._eval(f[1], env)
+                    if idx_f == len(fields) - 1 and isinstance(v, tuple):
+                        for ev in v:
+                            tb[ai] = ev
+                            ai += 1
+                    else:
+                        tb[ai] = self._first(v)
+                        ai += 1
+                else:
+                    tb[self._first(self._eval(f[1], env))] = self._first(self._eval(f[2], env))
+            return tb
+        if tag == "attr":
+            obj = self._first(self._eval(node[1], env))
+            if isinstance(obj, _LuauTable):
+                return obj.get_with_mt(node[2])
+            if isinstance(obj, str):
+                return self._string_lib.raw_get(node[2])
+            return getattr(obj, node[2])
+        if tag == "index":
+            obj = self._first(self._eval(node[1], env))
+            key = self._first(self._eval(node[2], env))
+            if isinstance(obj, _LuauTable):
+                return obj.get_with_mt(key)
+            return obj.get(key)
+        if tag == "call":
+            fn = self._first(self._eval(node[1], env))
+            args = self._eval_list(node[2], env)
+            if fn is None:
+                raise _LuauError(f"attempt to call a nil value ({node[1]})")
+            return fn(*args)
+        if tag == "mcall":
+            obj = self._first(self._eval(node[1], env))
+            args = self._eval_list(node[3], env)
+            if isinstance(obj, _LuauTable):
+                fn = obj.get_with_mt(node[2])
+                if fn is None:
+                    raise _LuauError(f"attempt to call nil method '{node[2]}'")
+                return fn(obj, *args)
+            if isinstance(obj, str):
+                fn = self._string_lib.raw_get(node[2])
+                if fn is None:
+                    raise _LuauError(f"unknown string method '{node[2]}'")
+                return fn(obj, *args)
+            return getattr(obj, node[2])(*args)
+        if tag == "unop":
+            op, v = node[1], self._first(self._eval(node[2], env))
+            if op == "-": return -v
+            if op == "not": return not self._truthy(v)
+            if op == "#": return v.length() if isinstance(v, _LuauTable) else len(v)
+        if tag == "binop":
+            op = node[1]
+            if op == "and":
+                lv = self._first(self._eval(node[2], env))
+                return self._first(self._eval(node[3], env)) if self._truthy(lv) else lv
+            if op == "or":
+                lv = self._first(self._eval(node[2], env))
+                return lv if self._truthy(lv) else self._first(self._eval(node[3], env))
+            l, r = self._first(self._eval(node[2], env)), self._first(self._eval(node[3], env))
+            if op == "+": return l + r
+            if op == "-": return l - r
+            if op == "*": return l * r
+            if op == "/": return l / r
+            if op == "//": return math.floor(l / r)
+            if op == "%": return l - math.floor(l / r) * r
+            if op == "^": return l ** r
+            if op == "..": return f"{self._lua_str(l)}{self._lua_str(r)}"
+            if op == "==": return (type(l) is bool) == (type(r) is bool) and l == r
+            if op == "~=": return not ((type(l) is bool) == (type(r) is bool) and l == r)
+            if op == "<": return l < r
+            if op == ">": return l > r
+            if op == "<=": return l <= r
+            if op == ">=": return l >= r
+        raise _LuauError(f"Unknown AST node {tag}")
+
+
+# --- 3D Geometry, Z-Fight, Grounding & Voxel-IoU Auditing ---
+def _rot_mat_deg(r_deg):
+    rx, ry, rz = [math.radians(float(v)) for v in r_deg]
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    Rx = ((1, 0, 0), (0, cx, -sx), (0, sx, cx))
+    Ry = ((cy, 0, sy), (0, 1, 0), (-sy, 0, cy))
+    Rz = ((cz, -sz, 0), (sz, cz, 0), (0, 0, 1))
+    def mm(a, b):
+        return tuple(tuple(sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)) for i in range(3))
+    return mm(mm(Rx, Ry), Rz)
+
+
+def _part_aabb(pt: dict) -> tuple[float, float, float, float, float, float]:
+    px, py, pz = [float(v) for v in pt["p"]]
+    sx, sy, sz = [float(v) for v in pt["sz"]]
+    r = pt.get("r")
+    if not r or all(abs(float(v)) < 1e-6 for v in r):
+        return (px - 0.5 * sx, py - 0.5 * sy, pz - 0.5 * sz, px + 0.5 * sx, py + 0.5 * sy, pz + 0.5 * sz)
+    rm = _rot_mat_deg(r)
+    hx = 0.5 * (abs(rm[0][0]) * sx + abs(rm[0][1]) * sy + abs(rm[0][2]) * sz)
+    hy = 0.5 * (abs(rm[1][0]) * sx + abs(rm[1][1]) * sy + abs(rm[1][2]) * sz)
+    hz = 0.5 * (abs(rm[2][0]) * sx + abs(rm[2][1]) * sy + abs(rm[2][2]) * sz)
+    return (px - hx, py - hy, pz - hz, px + hx, py + hy, pz + hz)
+
+
+def _block_faces(pt: dict):
+    """6 oriented quads (normal, d, 4 verts) for a Block part."""
+    px, py, pz = [float(v) for v in pt["p"]]
+    hx, hy, hz = [0.5 * float(v) for v in pt["sz"]]
+    r = pt.get("r")
+    rm = _rot_mat_deg(r) if (r and any(abs(float(v)) >= 1e-6 for v in r)) else ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    def tf(lx, ly, lz):
+        return (
+            rm[0][0] * lx + rm[0][1] * ly + rm[0][2] * lz + px,
+            rm[1][0] * lx + rm[1][1] * ly + rm[1][2] * lz + py,
+            rm[2][0] * lx + rm[2][1] * ly + rm[2][2] * lz + pz,
+        )
+    def tn(lx, ly, lz):
+        return (
+            rm[0][0] * lx + rm[0][1] * ly + rm[0][2] * lz,
+            rm[1][0] * lx + rm[1][1] * ly + rm[1][2] * lz,
+            rm[2][0] * lx + rm[2][1] * ly + rm[2][2] * lz,
+        )
+    spec = [
+        ((1, 0, 0), ((hx, -hy, -hz), (hx, hy, -hz), (hx, hy, hz), (hx, -hy, hz))),
+        ((-1, 0, 0), ((-hx, -hy, -hz), (-hx, -hy, hz), (-hx, hy, hz), (-hx, hy, -hz))),
+        ((0, 1, 0), ((-hx, hy, -hz), (-hx, hy, hz), (hx, hy, hz), (hx, hy, -hz))),
+        ((0, -1, 0), ((-hx, -hy, -hz), (hx, -hy, -hz), (hx, -hy, hz), (-hx, -hy, hz))),
+        ((0, 0, 1), ((-hx, -hy, hz), (hx, -hy, hz), (hx, hy, hz), (-hx, hy, hz))),
+        ((0, 0, -1), ((-hx, -hy, -hz), (-hx, hy, -hz), (hx, hy, -hz), (hx, -hy, -hz))),
+    ]
+    out = []
+    for n, vs in spec:
+        wn = tn(*n)
+        wvs = [tf(*v) for v in vs]
+        d = wn[0] * wvs[0][0] + wn[1] * wvs[0][1] + wn[2] * wvs[0][2]
+        out.append((wn, d, wvs))
+    return out
+
+
+def _poly2d_clip_area(poly, clip) -> float:
+    def area(p):
+        return abs(sum(p[i][0] * p[(i + 1) % len(p)][1] - p[(i + 1) % len(p)][0] * p[i][1] for i in range(len(p)))) * 0.5
+    def orient(p):
+        if sum((p[(i + 1) % len(p)][0] - p[i][0]) * (p[(i + 1) % len(p)][1] + p[i][1]) for i in range(len(p))) > 0:
+            return list(reversed(p))
+        return list(p)
+    poly, clip = orient(poly), orient(clip)
+    for i in range(len(clip)):
+        ax, ay = clip[i]
+        bx, by = clip[(i + 1) % len(clip)]
+        ex, ey = bx - ax, by - ay
+        inp = poly
+        poly = []
+        if not inp:
+            return 0.0
+        s = inp[-1]
+        for e in inp:
+            e_in = ex * (e[1] - ay) - ey * (e[0] - ax) >= -1e-9
+            s_in = ex * (s[1] - ay) - ey * (s[0] - ax) >= -1e-9
+            if e_in:
+                if not s_in:
+                    dx, dy = e[0] - s[0], e[1] - s[1]
+                    den = ex * dy - ey * dx
+                    if abs(den) > 1e-12:
+                        t = (ex * (ay - s[1]) - ey * (ax - s[0])) / den
+                        poly.append((s[0] + t * dx, s[1] + t * dy))
+                poly.append(e)
+            elif s_in:
+                dx, dy = e[0] - s[0], e[1] - s[1]
+                den = ex * dy - ey * dx
+                if abs(den) > 1e-12:
+                    t = (ex * (ay - s[1]) - ey * (ax - s[0])) / den
+                    poly.append((s[0] + t * dx, s[1] + t * dy))
+            s = e
+    return area(poly) if len(poly) >= 3 else 0.0
+
+
+def _is_rotated(pt: dict, eps: float = 1e-4) -> bool:
+    r = pt.get("r")
+    return bool(r) and any(abs(float(v)) >= eps for v in r)
+
+
+def _part_obb(pt: dict):
+    """Returns (center_3, axes_3x3_cols, half_extents_3)."""
+    px, py, pz = [float(v) for v in pt["p"]]
+    hx, hy, hz = [0.5 * float(v) for v in pt["sz"]]
+    if not _is_rotated(pt):
+        return (px, py, pz), ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)), (hx, hy, hz)
+    rm = _rot_mat_deg(pt["r"])
+    axes = (
+        (rm[0][0], rm[1][0], rm[2][0]),
+        (rm[0][1], rm[1][1], rm[2][1]),
+        (rm[0][2], rm[1][2], rm[2][2]),
+    )
+    return (px, py, pz), axes, (hx, hy, hz)
+
+
+def _obb_overlap(o1, o2, min_depth: float = 0.0, strict: bool = True) -> bool:
+    """3D Separating Axis Theorem (15 axes) for two OBBs.
+    Returns True iff penetration along all valid axes exceeds `min_depth` (or >= if strict=False).
+    """
+    c1, u, h1 = o1
+    c2, v, h2 = o2
+    tx, ty, tz = c2[0] - c1[0], c2[1] - c1[1], c2[2] - c1[2]
+    # Test 3 face normals of o1, 3 of o2, and 9 cross products
+    for i in range(3):
+        lx, ly, lz = u[i]
+        dist = abs(tx * lx + ty * ly + tz * lz)
+        r1 = h1[i]
+        r2 = (
+            h2[0] * abs(v[0][0] * lx + v[0][1] * ly + v[0][2] * lz)
+            + h2[1] * abs(v[1][0] * lx + v[1][1] * ly + v[1][2] * lz)
+            + h2[2] * abs(v[2][0] * lx + v[2][1] * ly + v[2][2] * lz)
+        )
+        pen = r1 + r2 - dist
+        if (pen <= min_depth) if strict else (pen < min_depth):
+            return False
+    for j in range(3):
+        lx, ly, lz = v[j]
+        dist = abs(tx * lx + ty * ly + tz * lz)
+        r2 = h2[j]
+        r1 = (
+            h1[0] * abs(u[0][0] * lx + u[0][1] * ly + u[0][2] * lz)
+            + h1[1] * abs(u[1][0] * lx + u[1][1] * ly + u[1][2] * lz)
+            + h1[2] * abs(u[2][0] * lx + u[2][1] * ly + u[2][2] * lz)
+        )
+        pen = r1 + r2 - dist
+        if (pen <= min_depth) if strict else (pen < min_depth):
+            return False
+    for i in range(3):
+        ui = u[i]
+        for j in range(3):
+            vj = v[j]
+            lx = ui[1] * vj[2] - ui[2] * vj[1]
+            ly = ui[2] * vj[0] - ui[0] * vj[2]
+            lz = ui[0] * vj[1] - ui[1] * vj[0]
+            l2 = lx * lx + ly * ly + lz * lz
+            if l2 < 1e-10:
+                continue
+            inv_l = 1.0 / math.sqrt(l2)
+            lx *= inv_l
+            ly *= inv_l
+            lz *= inv_l
+            dist = abs(tx * lx + ty * ly + tz * lz)
+            r1 = (
+                h1[0] * abs(u[0][0] * lx + u[0][1] * ly + u[0][2] * lz)
+                + h1[1] * abs(u[1][0] * lx + u[1][1] * ly + u[1][2] * lz)
+                + h1[2] * abs(u[2][0] * lx + u[2][1] * ly + u[2][2] * lz)
+            )
+            r2 = (
+                h2[0] * abs(v[0][0] * lx + v[0][1] * ly + v[0][2] * lz)
+                + h2[1] * abs(v[1][0] * lx + v[1][1] * ly + v[1][2] * lz)
+                + h2[2] * abs(v[2][0] * lx + v[2][1] * ly + v[2][2] * lz)
+            )
+            pen = r1 + r2 - dist
+            if (pen <= min_depth) if strict else (pen < min_depth):
+                return False
+    return True
+
+
+def _is_substantive_part(pt: dict) -> bool:
+    sx, sy, sz = [float(v) for v in pt["sz"]]
+    vol = sx * sy * sz
+    return vol >= MIN_SUBSTANTIVE_VOL and max(sx, sy, sz) >= MIN_SUBSTANTIVE_MAX_DIM
+
+
+def _is_collidable_solid(pt: dict) -> bool:
+    return pt.get("c") is not False and pt.get("m") not in NON_COLLIDABLE_MATS and pt.get("m") != "anchor"
+
+
+def _is_tiny_non_collidable(pt: dict) -> bool:
+    if _is_collidable_solid(pt):
+        return False
+    sx, sy, sz = [float(v) for v in pt["sz"]]
+    return max(sx, sy, sz) <= TINY_NC_MAX_DIM or (sx * sy * sz) < TINY_NC_MAX_VOL
+
+
+def _part_dedup_key(pt: dict) -> tuple:
+    # Coarse spatial quantization collapses exact-pose and sub-0.25-stud jittered stacking spam;
+    # tiny (max_dim <= 1.0 stud or vol < 0.25) non-collidable decor uses a coarser 1.5-stud bucket to block clump spam.
+    # Non-collidable parts omit rotation (rx, ry, rz) so rotating copies in place collapse to 1 part.
+    sx_f, sy_f, sz_f = [float(v) for v in pt["sz"]]
+    is_coll = _is_collidable_solid(pt)
+    if _is_tiny_non_collidable(pt):
+        g = TINY_NC_DEDUP_GRID
+        px, py, pz = [round(float(v) / g) * g for v in pt["p"]]
+    else:
+        px, py, pz = [round(float(v) * 2.0) / 2.0 for v in pt["p"]]
+    sx, sy, sz = round(sx_f, 1), round(sy_f, 1), round(sz_f, 1)
+    if not is_coll:
+        return (pt.get("s", "Block"), pt.get("m"), px, py, pz, sx, sy, sz)
+    r = pt.get("r") or [0.0, 0.0, 0.0]
+    rx, ry, rz = [round(float(v) / 5.0) * 5.0 for v in r]
+    return (pt.get("s", "Block"), pt.get("m"), px, py, pz, sx, sy, sz, rx, ry, rz)
+
+
+def _count_dedup_substantive(parts: list[dict]) -> int:
+    seen_collidable: set[tuple] = set()
+    seen_nc_regular: set[tuple] = set()
+    seen_tiny_nc: set[tuple] = set()
+    for p in parts:
+        if p.get("m") != "anchor" and _is_substantive_part(p):
+            pk = _part_dedup_key(p)
+            if _is_collidable_solid(p):
+                seen_collidable.add(pk)
+            elif _is_tiny_non_collidable(p):
+                seen_tiny_nc.add(pk)
+            else:
+                seen_nc_regular.add(pk)
+    nc_counted = min(len(seen_nc_regular) + min(len(seen_tiny_nc), MAX_TINY_NC_SUBSTANTIVE), MAX_NC_SUBSTANTIVE_PER_BUILD)
+    return len(seen_collidable) + nc_counted
+
+
+def _count_dedup_emissive(parts: list[dict]) -> int:
+    seen: set[tuple] = set()
+    for p in parts:
+        if p.get("m") in ("lantern", "accent") and _is_substantive_part(p):
+            seen.add(_part_dedup_key(p))
+    return len(seen)
+
+
+def _sphere_obb_overlap(c_ball, r_ball: float, obb, min_depth: float = 0.08) -> bool:
+    """Exact sphere-vs-OBB interior overlap test (penetration > min_depth)."""
+    c_box, axes, half = obb
+    dx, dy, dz = c_ball[0] - c_box[0], c_ball[1] - c_box[1], c_ball[2] - c_box[2]
+    dist2 = 0.0
+    inside = True
+    for i in range(3):
+        ax = axes[i]
+        proj = dx * ax[0] + dy * ax[1] + dz * ax[2]
+        hi = half[i]
+        if proj > hi:
+            inside = False
+            d = proj - hi
+            dist2 += d * d
+        elif proj < -hi:
+            inside = False
+            d = -hi - proj
+            dist2 += d * d
+    if inside:
+        return r_ball > min_depth
+    return (r_ball - math.sqrt(dist2)) > min_depth
+
+
+def _same_pose_overlap(pi: dict, pj: dict) -> bool:
+    """True when two curved parts (Cyl/Ball) are stacked at nearly identical pose/size."""
+    px1, py1, pz1 = [float(v) for v in pi["p"]]
+    px2, py2, pz2 = [float(v) for v in pj["p"]]
+    d = math.sqrt((px1 - px2) ** 2 + (py1 - py2) ** 2 + (pz1 - pz2) ** 2)
+    if d > 0.05:
+        return False
+    sx1, sy1, sz1 = [float(v) for v in pi["sz"]]
+    sx2, sy2, sz2 = [float(v) for v in pj["sz"]]
+    if max(abs(sx1 - sx2), abs(sy1 - sy2), abs(sz1 - sz2)) > 0.05:
+        return False
+    return True
+
+
+def _count_zfight_and_overlap(parts: list[dict]) -> tuple[int, int]:
+    """Returns (zfight_pairs, solid_3d_overlap_pairs) across Block, Cyl, Ball, Wedge."""
+    aabbs = [_part_aabb(pt) for pt in parts]
+    shapes = [pt.get("s", "Block") for pt in parts]
+    obbs = [_part_obb(pt) for pt in parts]
+    rotated = [_is_rotated(pt) for pt in parts]
+    coll = [
+        (pt.get("c") is not False and pt.get("m") not in NON_COLLIDABLE_MATS and pt.get("m") != "anchor")
+        for pt in parts
+    ]
+    n = len(parts)
+
+    # 1. Solid 3D interior overlap (>0.08 studs) for ALL collidable non-anchor shapes
+    ov = 0
+    for i in range(n):
+        if not coll[i]:
+            continue
+        pi = parts[i]
+        si = shapes[i]
+        a = aabbs[i]
+        for j in range(i + 1, n):
+            if not coll[j]:
+                continue
+            pj = parts[j]
+            sj = shapes[j]
+            b = aabbs[j]
+            # Fast AABB broad-phase
+            if not (min(a[3], b[3]) - max(a[0], b[0]) > 0.08 and
+                    min(a[4], b[4]) - max(a[1], b[1]) > 0.08 and
+                    min(a[5], b[5]) - max(a[2], b[2]) > 0.08):
+                continue
+            if si == "Ball" and sj == "Ball":
+                ci, cj = obbs[i][0], obbs[j][0]
+                d = math.sqrt((ci[0] - cj[0]) ** 2 + (ci[1] - cj[1]) ** 2 + (ci[2] - cj[2]) ** 2)
