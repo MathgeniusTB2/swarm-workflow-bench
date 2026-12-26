@@ -1598,3 +1598,802 @@ class _LuauParser:
             op = self.advance()[1]
             left = ("BIN", op, left, self.parse_unary())
         return left
+
+    def parse_unary(self) -> Any:
+        if self.match("KW", "not"):
+            return ("UN", "not", self.parse_unary())
+        if self.peek()[0] == "OP" and self.peek()[1] in ("-", "#"):
+            op = self.advance()[1]
+            return ("UN", op, self.parse_unary())
+        return self.parse_pow()
+
+    def parse_pow(self) -> Any:
+        left = self.parse_cast()
+        if self.match("OP", "^"):
+            return ("BIN", "^", left, self.parse_unary())
+        return left
+
+    def parse_cast(self) -> Any:
+        expr = self.parse_suffixed_expr()
+        while self.match("OP", "::"):
+            self.skip_type()
+        return expr
+
+    def parse_suffixed_expr(self) -> Any:
+        expr = self.parse_primary()
+        while True:
+            if self.match("OP", "."):
+                expr = ("INDEX", expr, ("STR", self.expect("ID")))
+            elif self.match("OP", "["):
+                key = self.parse_expr()
+                self.expect("OP", "]")
+                expr = ("INDEX", expr, key)
+            elif self.match("OP", ":"):
+                mname = self.expect("ID")
+                args = self.parse_call_args()
+                expr = ("METHOD", expr, mname, args)
+            elif self.peek() == ("OP", "(") or self.peek()[0] == "STR" or self.peek() == ("OP", "{"):
+                args = self.parse_call_args()
+                expr = ("CALL", expr, args)
+            else:
+                break
+        return expr
+
+    def parse_call_args(self) -> list[Any]:
+        if self.match("OP", "("):
+            if self.match("OP", ")"):
+                return []
+            args = self.parse_expr_list()
+            self.expect("OP", ")")
+            return args
+        if self.peek()[0] == "STR":
+            return [("STR", self.advance()[1])]
+        if self.peek() == ("OP", "{"):
+            return [self.parse_table()]
+        raise _LuauError(f"Expected call arguments, got {self.peek()}")
+
+    def parse_primary(self) -> Any:
+        k, v = self.peek()
+        if k == "NUM":
+            self.advance()
+            return ("NUM", v)
+        if k == "STR":
+            self.advance()
+            return ("STR", v)
+        if k == "KW":
+            if v == "nil":
+                self.advance()
+                return ("NIL",)
+            if v == "true":
+                self.advance()
+                return ("BOOL", True)
+            if v == "false":
+                self.advance()
+                return ("BOOL", False)
+            if v == "function":
+                self.advance()
+                self.skip_type_params()
+                params, vararg, body = self.parse_func_body()
+                return ("FUNC_EXPR", params, vararg, body)
+        if k == "ID":
+            self.advance()
+            return ("VAR", v)
+        if self.match("OP", "("):
+            e = self.parse_expr()
+            self.expect("OP", ")")
+            return ("PAREN", e)
+        if self.peek() == ("OP", "{"):
+            return self.parse_table()
+        if self.match("OP", "..."):
+            return ("VARARG",)
+        raise _LuauError(f"Unexpected token: {k} {v!r}")
+
+    def parse_table(self) -> Any:
+        self.expect("OP", "{")
+        entries: list[tuple[Any, Any]] = []
+        while not self.match("OP", "}"):
+            if self.match("OP", "["):
+                key = self.parse_expr()
+                self.expect("OP", "]")
+                self.expect("OP", "=")
+                val = self.parse_expr()
+                entries.append((key, val))
+            elif self.peek()[0] == "ID" and self.peek(1) == ("OP", "="):
+                key_name = self.advance()[1]
+                self.advance()
+                val = self.parse_expr()
+                entries.append((("STR", key_name), val))
+            else:
+                val = self.parse_expr()
+                entries.append((None, val))
+            if not (self.match("OP", ",") or self.match("OP", ";")):
+                self.expect("OP", "}")
+                break
+        return ("TABLE", entries)
+
+
+def _truthy(val: Any) -> bool:
+    return val is not None and val is not False
+
+
+def _safe_float(x: Any) -> float:
+    try:
+        if isinstance(x, complex):
+            return math.nan
+        return float(x)
+    except (OverflowError, ValueError, TypeError):
+        if isinstance(x, int):
+            return math.inf if x > 0 else -math.inf
+        return math.nan
+
+
+def _safe_div(a: Any, b: Any) -> float:
+    fa = _safe_float(a)
+    fb = _safe_float(b)
+    if math.isnan(fa) or math.isnan(fb):
+        return math.nan
+    if fb == 0.0:
+        if fa == 0.0:
+            return math.nan
+        return math.copysign(math.inf, fa) * (1.0 if math.copysign(1.0, fb) > 0.0 else -1.0)
+    try:
+        res = fa / fb
+        return math.nan if isinstance(res, complex) else res
+    except OverflowError:
+        return math.copysign(math.inf, fa) * (1.0 if math.copysign(1.0, fb) > 0.0 else -1.0)
+    except (ValueError, ZeroDivisionError):
+        return math.nan
+
+
+def _safe_floordiv(a: Any, b: Any) -> float:
+    fa = _safe_float(a)
+    fb = _safe_float(b)
+    if fb == 0.0 or math.isnan(fa) or math.isnan(fb):
+        return math.nan
+    try:
+        q = fa / fb
+        if not _isfinite(q):
+            return q
+        return float(math.floor(q))
+    except OverflowError:
+        return math.copysign(math.inf, fa) * (1.0 if math.copysign(1.0, fb) > 0.0 else -1.0)
+    except (ValueError, ZeroDivisionError):
+        return math.nan
+
+
+def _safe_mod(a: Any, b: Any) -> float:
+    fa = _safe_float(a)
+    fb = _safe_float(b)
+    if fb == 0.0 or math.isnan(fa) or math.isnan(fb) or math.isinf(fa):
+        return math.nan
+    try:
+        q = math.floor(fa / fb)
+        return fa - q * fb
+    except (OverflowError, ValueError, ZeroDivisionError):
+        return math.nan
+
+
+def _safe_pow(a: Any, b: Any) -> float:
+    fa = _safe_float(a)
+    fb = _safe_float(b)
+    if fa == 1.0 or fb == 0.0:
+        return 1.0
+    if math.isnan(fa) or math.isnan(fb):
+        return math.nan
+    if fa == 0.0 and fb < 0.0:
+        if math.isfinite(fb) and fb.is_integer() and (int(fb) % 2 != 0):
+            return math.copysign(math.inf, fa)
+        return math.inf
+    if fa < 0.0 and math.isfinite(fb) and not fb.is_integer():
+        return math.nan
+    try:
+        res = fa ** fb
+    except ZeroDivisionError:
+        if math.isfinite(fb) and fb.is_integer() and (int(fb) % 2 != 0):
+            return math.copysign(math.inf, fa)
+        return math.inf
+    except ValueError:
+        return math.nan
+    except OverflowError:
+        if fa < 0.0 and math.isfinite(fb) and fb.is_integer() and (int(fb) % 2 != 0):
+            return -math.inf
+        return math.inf
+    if isinstance(res, complex):
+        return math.nan
+    return float(res)
+
+
+def _safe_log(x: Any, b: Any = None) -> float:
+    fx = _safe_float(x)
+    if math.isnan(fx) or fx < 0.0:
+        return math.nan
+    if fx == 0.0:
+        return -math.inf
+    try:
+        if b is None:
+            return math.log(fx)
+        fb = _safe_float(b)
+        if math.isnan(fb) or fb <= 0.0 or fb == 1.0:
+            return math.nan
+        return math.log(fx, fb)
+    except (ValueError, ZeroDivisionError):
+        return math.nan
+    except OverflowError:
+        return math.inf
+
+
+def _safe_fmod(x: Any, y: Any) -> float:
+    fx = _safe_float(x)
+    fy = _safe_float(y)
+    if fy == 0.0 or math.isnan(fx) or math.isnan(fy) or math.isinf(fx):
+        return math.nan
+    try:
+        return math.fmod(fx, fy)
+    except (ValueError, OverflowError, ZeroDivisionError):
+        return math.nan
+
+
+def _safe_ldexp(x: Any, i: Any) -> float:
+    fx = _safe_float(x)
+    fi = _safe_float(i)
+    if math.isnan(fx) or math.isnan(fi):
+        return math.nan
+    if not _isfinite(fx):
+        return fx
+    if math.isinf(fi):
+        return 0.0 if fi < 0.0 else math.copysign(math.inf, fx)
+    try:
+        return math.ldexp(fx, int(fi))
+    except OverflowError:
+        return math.copysign(math.inf, fx)
+    except ValueError:
+        return math.nan
+
+
+def _build_luau_globals() -> dict[str, Any]:
+    g: dict[str, Any] = {}
+
+    def _tbl_from_dict(d: dict[str, Any]) -> _LuaTable:
+        t = _LuaTable()
+        for k, v in d.items():
+            t.set(k, v)
+        return t
+
+    def _safe_math1(fn, signed_overflow: bool = False):
+        def _wrap(x):
+            fx = _safe_float(_first(x))
+            if math.isnan(fx):
+                return math.nan
+            try:
+                res = fn(fx)
+                if isinstance(res, complex):
+                    return math.nan
+                return res
+            except ValueError:
+                return math.nan
+            except OverflowError:
+                return math.copysign(math.inf, fx) if signed_overflow else math.inf
+            except ZeroDivisionError:
+                return math.nan
+        return _wrap
+
+    def _safe_math2(fn):
+        def _wrap(a, b):
+            fa = _safe_float(_first(a))
+            fb = _safe_float(_first(b))
+            try:
+                res = fn(fa, fb)
+                if isinstance(res, complex):
+                    return math.nan
+                return res
+            except ValueError:
+                return math.nan
+            except OverflowError:
+                return math.inf
+            except ZeroDivisionError:
+                return math.nan
+        return _wrap
+
+    math_lib = _tbl_from_dict({
+        "pi": math.pi,
+        "huge": math.inf,
+        "abs": lambda x: abs(_safe_float(_first(x))),
+        "fabs": lambda x: abs(_safe_float(_first(x))),
+        "ceil": _safe_math1(math.ceil, signed_overflow=True),
+        "floor": _safe_math1(math.floor, signed_overflow=True),
+        "round": lambda x: (math.floor(_safe_float(_first(x)) + 0.5) if _isfinite(_safe_float(_first(x))) else _safe_float(_first(x))),
+        "sqrt": lambda x: math.nan if (math.isnan(_safe_float(_first(x))) or _safe_float(_first(x)) < 0.0) else math.sqrt(_safe_float(_first(x))),
+        "sin": _safe_math1(math.sin),
+        "cos": _safe_math1(math.cos),
+        "tan": _safe_math1(math.tan),
+        "asin": lambda x: math.nan if (math.isnan(_safe_float(_first(x))) or abs(_safe_float(_first(x))) > 1.0) else math.asin(_safe_float(_first(x))),
+        "acos": lambda x: math.nan if (math.isnan(_safe_float(_first(x))) or abs(_safe_float(_first(x))) > 1.0) else math.acos(_safe_float(_first(x))),
+        "atan": _safe_math1(math.atan),
+        "atan2": _safe_math2(math.atan2),
+        "sinh": _safe_math1(math.sinh, signed_overflow=True),
+        "cosh": _safe_math1(math.cosh),
+        "tanh": _safe_math1(math.tanh),
+        "deg": _safe_math1(math.degrees, signed_overflow=True),
+        "degrees": _safe_math1(math.degrees, signed_overflow=True),
+        "rad": _safe_math1(math.radians, signed_overflow=True),
+        "radians": _safe_math1(math.radians, signed_overflow=True),
+        "exp": _safe_math1(math.exp),
+        "log": lambda x, b=None: _safe_log(_first(x), None if b is None else _first(b)),
+        "log10": lambda x: math.nan if (math.isnan(_safe_float(_first(x))) or _safe_float(_first(x)) < 0.0) else (-math.inf if _safe_float(_first(x)) == 0.0 else math.log10(_safe_float(_first(x)))),
+        "pow": lambda x, y: _safe_pow(_first(x), _first(y)),
+        "fmod": lambda x, y: _safe_fmod(_first(x), _first(y)),
+        "ldexp": lambda x, i: _safe_ldexp(_first(x), _first(i)),
+        "min": lambda *args: min(_safe_float(_first(a)) for a in args),
+        "max": lambda *args: max(_safe_float(_first(a)) for a in args),
+        "clamp": lambda x, lo, hi: max(_safe_float(_first(lo)), min(_safe_float(_first(hi)), _safe_float(_first(x)))),
+        "sign": lambda x: 0.0 if _safe_float(_first(x)) == 0.0 else (math.nan if math.isnan(_safe_float(_first(x))) else (1.0 if _safe_float(_first(x)) > 0.0 else -1.0)),
+    })
+
+    def _tbl_insert(t: _LuaTable, a: Any, b: Any = None) -> None:
+        if not isinstance(t, _LuaTable):
+            return
+        n = t.length()
+        if b is None:
+            t.set(n + 1, _first(a))
+        else:
+            pos = int(_first(a))
+            for i in range(n, pos - 1, -1):
+                t.set(i + 1, t.get(i))
+            t.set(pos, _first(b))
+
+    def _tbl_remove(t: _LuaTable, pos: Any = None) -> Any:
+        if not isinstance(t, _LuaTable):
+            return None
+        n = t.length()
+        idx = n if pos is None else int(_first(pos))
+        val = t.get(idx)
+        for i in range(idx, n):
+            t.set(i, t.get(i + 1))
+        t.set(n, None)
+        return val
+
+    def _tbl_concat(t: _LuaTable, sep: Any = "", i: Any = 1, j: Any = None) -> str:
+        if not isinstance(t, _LuaTable):
+            return ""
+        s_i = int(_first(i))
+        s_j = t.length() if j is None else int(_first(j))
+        return str(_first(sep)).join(str(t.get(k)) for k in range(s_i, s_j + 1))
+
+    table_lib = _tbl_from_dict({
+        "insert": _tbl_insert,
+        "remove": _tbl_remove,
+        "concat": _tbl_concat,
+        "clone": lambda t: _tbl_from_dict({k: v for k, v in t.items_in_order()}) if isinstance(t, _LuaTable) else t,
+        "unpack": lambda t, i=1, j=None: _Multi([
+            t.get(k) for k in range(int(_first(i)), (t.length() if j is None else int(_first(j))) + 1)
+        ]) if isinstance(t, _LuaTable) else _Multi([]),
+    })
+
+    def _str_find(s: Any, pat: Any, init: Any = 1, plain: Any = False) -> _Multi:
+        ss = str(_first(s))
+        sp = str(_first(pat))
+        start = int(_first(init)) - 1
+        if start < 0:
+            start = max(0, len(ss) + start + 1)
+        idx = ss.find(sp, start)
+        if idx == -1:
+            return _Multi([None])
+        return _Multi([idx + 1, idx + len(sp)])
+
+    def _str_sub(s: Any, i: Any, j: Any = -1) -> str:
+        ss = str(_first(s))
+        n = len(ss)
+        ii = int(_first(i))
+        jj = int(_first(j))
+        if ii < 0:
+            ii = n + ii + 1
+        if jj < 0:
+            jj = n + jj + 1
+        ii = max(1, ii)
+        jj = min(n, jj)
+        if ii > jj:
+            return ""
+        return ss[ii - 1:jj]
+
+    string_lib = _tbl_from_dict({
+        "find": _str_find,
+        "sub": _str_sub,
+        "len": lambda s: len(str(_first(s))),
+        "lower": lambda s: str(_first(s)).lower(),
+        "upper": lambda s: str(_first(s)).upper(),
+        "rep": lambda s, n: str(_first(s)) * max(0, int(_first(n))),
+        "format": lambda fmt, *args: str(_first(fmt)) % tuple(_first(a) for a in args),
+    })
+
+    def _ipairs_iter(t: _LuaTable, idx: int) -> _Multi:
+        nxt = idx + 1
+        v = t.get(nxt) if isinstance(t, _LuaTable) else None
+        if v is None:
+            return _Multi([None])
+        return _Multi([nxt, v])
+
+    def _pairs_iter(t: _LuaTable, prev_key: Any) -> _Multi:
+        if not isinstance(t, _LuaTable):
+            return _Multi([None])
+        items = t.items_in_order()
+        if prev_key is None:
+            if not items:
+                return _Multi([None])
+            return _Multi([items[0][0], items[0][1]])
+        for i, (k, _) in enumerate(items):
+            if _lua_eq(k, prev_key):
+                if i + 1 < len(items):
+                    return _Multi([items[i + 1][0], items[i + 1][1]])
+                return _Multi([None])
+        return _Multi([None])
+
+    def _typeof(x: Any) -> str:
+        x = _first(x)
+        if x is None:
+            return "nil"
+        if isinstance(x, bool):
+            return "boolean"
+        if isinstance(x, (int, float)):
+            return "number"
+        if isinstance(x, str):
+            return "string"
+        if isinstance(x, _LuaTable):
+            return "table"
+        return "function"
+
+    g.update({
+        "math": math_lib,
+        "table": table_lib,
+        "string": string_lib,
+        "ipairs": lambda t: _Multi([_ipairs_iter, _first(t), 0]),
+        "pairs": lambda t: _Multi([_pairs_iter, _first(t), None]),
+        "next": _pairs_iter,
+        "type": _typeof,
+        "typeof": _typeof,
+        "tostring": lambda x: "nil" if _first(x) is None else str(_first(x)),
+        "tonumber": lambda x: float(_first(x)) if isinstance(_first(x), str) and "." in _first(x) else (int(_first(x)) if isinstance(_first(x), str) and _first(x).lstrip("+-").isdigit() else (_first(x) if isinstance(_first(x), (int, float)) else None)),
+        "assert": lambda cond, msg="assertion failed": _first(cond) if _truthy(_first(cond)) else (_ for _ in ()).throw(_LuauError(str(msg))),
+        "print": lambda *args: None,
+        "unpack": table_lib.get("unpack"),
+    })
+    return g
+
+
+class _LuauVM:
+    def __init__(self) -> None:
+        self.steps = 0
+        self.depth = 0
+        self.globals = _build_luau_globals()
+        self.root_scope = _Scope(parent=None, globals_tbl=self.globals)
+
+    def _tick(self) -> None:
+        self.steps += 1
+        if self.steps > MAX_LUAU_STEPS:
+            raise _LuauError("Luau execution step limit exceeded")
+
+    def run(self, src: str) -> Any:
+        toks = _tokenize_luau(src)
+        parser = _LuauParser(toks)
+        block = parser.parse_block(set())
+        try:
+            self.exec_block(block, self.root_scope)
+            return None
+        except _ReturnSignal as sig:
+            return sig.values[0] if sig.values else None
+
+    def _expand(self, exprs: list[Any], scope: _Scope) -> list[Any]:
+        if not exprs:
+            return []
+        vals: list[Any] = []
+        last_idx = len(exprs) - 1
+        for i, e in enumerate(exprs):
+            v = self.eval_expr(e, scope)
+            if i == last_idx:
+                vals.extend(_to_values(v))
+            else:
+                vals.append(_first(v))
+        return vals
+
+    def _call(self, fn: Any, args: list[Any]) -> Any:
+        fn = _first(fn)
+        if isinstance(fn, _LuaFunc):
+            self.depth += 1
+            if self.depth > MAX_LUAU_CALL_DEPTH:
+                self.depth -= 1
+                raise _LuauError("Luau call depth exceeded")
+            try:
+                varargs = tuple(args[len(fn.params):]) if fn.vararg else ()
+                cscope = _Scope(parent=fn.scope, varargs=varargs)
+                for idx, pname in enumerate(fn.params):
+                    cscope.define(pname, args[idx] if idx < len(args) else None)
+                try:
+                    self.exec_block(fn.body, cscope)
+                    return _Multi([])
+                except _ReturnSignal as sig:
+                    return _Multi(sig.values) if len(sig.values) != 1 else sig.values[0]
+            finally:
+                self.depth -= 1
+        if callable(fn):
+            return fn(*args)
+        raise _LuauError(f"Attempt to call non-function: {type(fn).__name__}")
+
+    def exec_block(self, stmts: list[Any], scope: _Scope) -> None:
+        for st in stmts:
+            self.exec_stmt(st, scope)
+
+    def exec_stmt(self, st: Any, scope: _Scope) -> None:
+        self._tick()
+        tag = st[0]
+        if tag == "NOOP":
+            return
+        if tag == "BREAK":
+            raise _BreakSignal()
+        if tag == "CONTINUE":
+            raise _ContinueSignal()
+        if tag == "RETURN":
+            raise _ReturnSignal(self._expand(st[1], scope))
+        if tag == "LOCAL":
+            _, names, exprs = st
+            vals = self._expand(exprs, scope)
+            for idx, nm in enumerate(names):
+                scope.define(nm, vals[idx] if idx < len(vals) else None)
+            return
+        if tag == "LOCAL_FUNC":
+            _, name, params, vararg, body = st
+            fn = _LuaFunc(params, vararg, body, scope)
+            scope.define(name, fn)
+            return
+        if tag == "FUNC_DEF":
+            _, target, params, vararg, body = st
+            fn = _LuaFunc(params, vararg, body, scope)
+            if len(target) == 1:
+                scope.assign(target[0], fn)
+            else:
+                obj = scope.get(target[0])
+                for seg in target[1:-1]:
+                    if not isinstance(obj, _LuaTable):
+                        raise _LuauError(f"Cannot index non-table {seg!r}")
+                    obj = obj.get(seg)
+                if isinstance(obj, _LuaTable):
+                    obj.set(target[-1], fn)
+            return
+        if tag == "ASSIGN":
+            _, targets, exprs = st
+            vals = self._expand(exprs, scope)
+            for idx, tgt in enumerate(targets):
+                val = vals[idx] if idx < len(vals) else None
+                if tgt[0] == "VAR":
+                    scope.assign(tgt[1], val)
+                elif tgt[0] == "INDEX":
+                    obj = _first(self.eval_expr(tgt[1], scope))
+                    key = _first(self.eval_expr(tgt[2], scope))
+                    if isinstance(obj, _LuaTable):
+                        obj.set(key, val)
+            return
+        if tag == "EXPR_STMT":
+            self.eval_expr(st[1], scope)
+            return
+        if tag == "DO":
+            self.exec_block(st[1], _Scope(parent=scope))
+            return
+        if tag == "IF":
+            _, branches, else_body = st
+            for cond, body in branches:
+                if _truthy(_first(self.eval_expr(cond, scope))):
+                    self.exec_block(body, _Scope(parent=scope))
+                    return
+            if else_body is not None:
+                self.exec_block(else_body, _Scope(parent=scope))
+            return
+        if tag == "FOR_NUM":
+            _, var, start_e, stop_e, step_e, body = st
+            cur = float(_first(self.eval_expr(start_e, scope)))
+            lim = float(_first(self.eval_expr(stop_e, scope)))
+            stp = float(_first(self.eval_expr(step_e, scope)))
+            if stp == 0.0:
+                raise _LuauError("for step cannot be 0")
+            while (stp > 0 and cur <= lim) or (stp < 0 and cur >= lim):
+                self._tick()
+                sub = _Scope(parent=scope)
+                sub.define(var, int(cur) if cur.is_integer() else cur)
+                try:
+                    self.exec_block(body, sub)
+                except _BreakSignal:
+                    break
+                except _ContinueSignal:
+                    pass
+                cur += stp
+            return
+        if tag == "FOR_IN":
+            _, vars_list, iters, body = st
+            it_vals = self._expand(iters, scope)
+            iter_fn = it_vals[0] if len(it_vals) > 0 else None
+            state = it_vals[1] if len(it_vals) > 1 else None
+            ctrl = it_vals[2] if len(it_vals) > 2 else None
+            while True:
+                self._tick()
+                res = _to_values(self._call(iter_fn, [state, ctrl]))
+                if not res or res[0] is None:
+                    break
+                ctrl = res[0]
+                sub = _Scope(parent=scope)
+                for idx, vn in enumerate(vars_list):
+                    sub.define(vn, res[idx] if idx < len(res) else None)
+                try:
+                    self.exec_block(body, sub)
+                except _BreakSignal:
+                    break
+                except _ContinueSignal:
+                    pass
+            return
+        if tag == "WHILE":
+            _, cond, body = st
+            while _truthy(_first(self.eval_expr(cond, scope))):
+                self._tick()
+                try:
+                    self.exec_block(body, _Scope(parent=scope))
+                except _BreakSignal:
+                    break
+                except _ContinueSignal:
+                    pass
+            return
+        if tag == "REPEAT":
+            _, body, cond = st
+            while True:
+                self._tick()
+                sub = _Scope(parent=scope)
+                try:
+                    self.exec_block(body, sub)
+                except _BreakSignal:
+                    break
+                except _ContinueSignal:
+                    pass
+                if _truthy(_first(self.eval_expr(cond, sub))):
+                    break
+            return
+
+    def eval_expr(self, e: Any, scope: _Scope) -> Any:
+        tag = e[0]
+        if tag == "NUM":
+            return e[1]
+        if tag == "STR":
+            return e[1]
+        if tag == "BOOL":
+            return e[1]
+        if tag == "NIL":
+            return None
+        if tag == "VAR":
+            return scope.get(e[1])
+        if tag == "VARARG":
+            return _Multi(list(scope.get_varargs()))
+        if tag == "PAREN":
+            return _first(self.eval_expr(e[1], scope))
+        if tag == "FUNC_EXPR":
+            return _LuaFunc(e[1], e[2], e[3], scope)
+        if tag == "TABLE":
+            tbl = _LuaTable()
+            arr_i = 1
+            entries = e[1]
+            last_i = len(entries) - 1
+            for idx, (ke, ve) in enumerate(entries):
+                if ke is None:
+                    if idx == last_i:
+                        for v in _to_values(self.eval_expr(ve, scope)):
+                            tbl.set(arr_i, v)
+                            arr_i += 1
+                    else:
+                        tbl.set(arr_i, _first(self.eval_expr(ve, scope)))
+                        arr_i += 1
+                else:
+                    tbl.set(_first(self.eval_expr(ke, scope)), _first(self.eval_expr(ve, scope)))
+            return tbl
+        if tag == "INDEX":
+            obj = _first(self.eval_expr(e[1], scope))
+            key = _first(self.eval_expr(e[2], scope))
+            if isinstance(obj, _LuaTable):
+                return obj.get(key)
+            if obj is None:
+                return None
+            raise _LuauError(f"Attempt to index {type(obj).__name__} with {key!r}")
+        if tag == "CALL":
+            fn = _first(self.eval_expr(e[1], scope))
+            args = self._expand(e[2], scope)
+            return self._call(fn, args)
+        if tag == "METHOD":
+            obj = _first(self.eval_expr(e[1], scope))
+            mname = e[2]
+            if isinstance(obj, _LuaTable):
+                fn = obj.get(mname)
+            elif isinstance(obj, str):
+                fn = self.globals["string"].get(mname)
+            else:
+                fn = None
+            args = [obj] + self._expand(e[3], scope)
+            return self._call(fn, args)
+        if tag == "UN":
+            op = e[1]
+            val = _first(self.eval_expr(e[2], scope))
+            if op == "not":
+                return not _truthy(val)
+            if op == "-":
+                return -val
+            if op == "#":
+                if isinstance(val, _LuaTable):
+                    return val.length()
+                if isinstance(val, str):
+                    return len(val)
+                return 0
+        if tag == "BIN":
+            op = e[1]
+            if op == "and":
+                lv = _first(self.eval_expr(e[2], scope))
+                return self.eval_expr(e[3], scope) if _truthy(lv) else lv
+            if op == "or":
+                lv = _first(self.eval_expr(e[2], scope))
+                return lv if _truthy(lv) else self.eval_expr(e[3], scope)
+            lv = _first(self.eval_expr(e[2], scope))
+            rv = _first(self.eval_expr(e[3], scope))
+            if op == "+":
+                return lv + rv
+            if op == "-":
+                return lv - rv
+            if op == "*":
+                return lv * rv
+            if op == "/":
+                return _safe_div(lv, rv)
+            if op == "//":
+                return _safe_floordiv(lv, rv)
+            if op == "%":
+                return _safe_mod(lv, rv)
+            if op == "^":
+                return _safe_pow(lv, rv)
+            if op == "..":
+                return str(lv) + str(rv)
+            if op == "==":
+                return _lua_eq(lv, rv)
+            if op == "~=":
+                return not _lua_eq(lv, rv)
+            if op == "<":
+                return lv < rv
+            if op == ">":
+                return lv > rv
+            if op == "<=":
+                return lv <= rv
+            if op == ">=":
+                return lv >= rv
+        if tag == "IF_EXPR":
+            _, branches, else_e = e
+            for cond, then_e in branches:
+                if _truthy(_first(self.eval_expr(cond, scope))):
+                    return self.eval_expr(then_e, scope)
+            return self.eval_expr(else_e, scope)
+        raise _LuauError(f"Unknown expr node: {tag}")
+
+
+# ---------------------------------------------------------------------------
+# Luau Block Pack Auditor
+# ---------------------------------------------------------------------------
+def _euler_deg_to_mat3(rx: float, ry: float, rz: float) -> tuple[float, ...]:
+    cx, sx = math.cos(math.radians(rx)), math.sin(math.radians(rx))
+    cy, sy = math.cos(math.radians(ry)), math.sin(math.radians(ry))
+    cz, sz = math.cos(math.radians(rz)), math.sin(math.radians(rz))
+    # R = Ry * Rx * Rz (matches Roblox YXZ order)
+    return (
+        cy*cz + sy*sx*sz,  -cy*sz + sy*sx*cz,  sy*cx,
+        cx*sz,              cx*cz,             -sx,
+        -sy*cz + cy*sx*sz,  sy*sz + cy*sx*cz,  cy*cx,
+    )
+
+
+def _block_faces(
+    p: tuple[float, float, float],
+    sz: tuple[float, float, float],
+    rot: tuple[float, float, float],
+) -> list[tuple[tuple[float, float, float], list[tuple[float, float, float]]]]:
+    """Return 6 oriented faces as (unit_normal, [4 world-space corner vertices])."""
+    px, py, pz = p
+    hx, hy, hz = sz[0] * 0.5, sz[1] * 0.5, sz[2] * 0.5
+    m = _euler_deg_to_mat3(rot[0], rot[1], rot[2])
+    m0, m1, m2, m3, m4, m5, m6, m7, m8 = m
+
+    def xform(x: float, y: float, z: float) -> tuple[float, float, float]:
