@@ -2098,3 +2098,663 @@ class _LuauInterp:
         math_lib.set("ceil", lambda x: float(math.ceil(_safe_float(x))) if math.isfinite(_safe_float(x)) else _safe_float(x))
         math_lib.set("exp", _safe_exp)
         math_lib.set("fmod", _safe_fmod)
+        math_lib.set("min", lambda *a: min(_safe_float(x) for x in a))
+        math_lib.set("max", lambda *a: max(_safe_float(x) for x in a))
+        math_lib.set("pow", self._safe_pow)
+        math_lib.set("clamp", lambda x, lo, hi: max(_safe_float(lo), min(_safe_float(hi), _safe_float(x))))
+        math_lib.set("pi", math.pi)
+        math_lib.set("huge", float("inf"))
+
+        def _type(v):
+            if v is None: return "nil"
+            if isinstance(v, bool): return "boolean"
+            if isinstance(v, (int, float)): return "number"
+            if isinstance(v, str): return "string"
+            if isinstance(v, _LuaTable): return "table"
+            if isinstance(v, _LuaFunc) or callable(v): return "function"
+            return "userdata"
+
+        def _tonumber(v):
+            try:
+                return float(v)
+            except (ValueError, TypeError):
+                return None
+
+        g.define("ipairs", _ipairs)
+        g.define("pairs", _pairs)
+        g.define("table", tbl_lib)
+        g.define("string", str_lib)
+        g.define("math", math_lib)
+        g.define("type", _type)
+        g.define("typeof", _type)
+        g.define("tostring", lambda v: "nil" if v is None else ("true" if v is True else ("false" if v is False else str(v))))
+        g.define("tonumber", _tonumber)
+        g.define("print", lambda *a: None)
+        g.define("assert", lambda c, msg="assertion failed": c if self._truthy(c) else (_ for _ in ()).throw(_LuauError(str(msg))))
+        g.define("error", lambda msg="error": (_ for _ in ()).throw(_LuauError(str(msg))))
+        g.define("unpack", tbl_lib.get("unpack"))
+        g.define("select", lambda idx, *a: float(len(a)) if idx == "#" else _Multi(list(a[int(idx) - 1:])))
+        g.define("setmetatable", lambda t, _m: t)
+        g.define("getmetatable", lambda _t: None)
+        g.define("rawget", lambda t, k: t.get(k) if isinstance(t, _LuaTable) else None)
+        g.define("rawset", lambda t, k, v: t.set(k, v) if isinstance(t, _LuaTable) else None)
+
+    def run(self, stmts):
+        try:
+            self._exec_block(stmts, self.globals)
+        except _ReturnSig as r:
+            return r.vals[0] if r.vals else None
+        return None
+
+    def _call(self, fn, raw_args):
+        self._tick()
+        args = self._to_list(raw_args)
+        if isinstance(fn, _LuaFunc):
+            fenv = _Env(fn.env)
+            for idx, p in enumerate(fn.params):
+                fenv.define(p, args[idx] if idx < len(args) else None)
+            if fn.has_vararg:
+                fenv.define("...", _Multi(args[len(fn.params):]))
+            try:
+                self._exec_block(fn.body, fenv)
+            except _ReturnSig as r:
+                return _Multi(r.vals) if len(r.vals) != 1 else r.vals[0]
+            return None
+        if callable(fn):
+            return fn(*args)
+        raise _LuauError(f"Attempt to call non-function value: {fn!r}")
+
+    def _exec_block(self, stmts, env):
+        for st in stmts:
+            self._tick()
+            kind = st[0]
+            if kind == "nop":
+                continue
+            elif kind == "local":
+                _, names, exprs = st
+                vals = self._to_list([self._eval(e, env) for e in exprs])
+                for i, nm in enumerate(names):
+                    env.define(nm, vals[i] if i < len(vals) else None)
+            elif kind == "local_func":
+                _, nm, fnode = st
+                env.define(nm, _LuaFunc(fnode[1], fnode[2], fnode[3], env))
+            elif kind == "func_def":
+                _, parts, fnode = st
+                fn = _LuaFunc(fnode[1], fnode[2], fnode[3], env)
+                if len(parts) == 1:
+                    env.set(parts[0], fn)
+                else:
+                    obj = env.get(parts[0])
+                    for p in parts[1:-1]:
+                        if isinstance(obj, _LuaTable):
+                            obj = obj.get(p)
+                    if isinstance(obj, _LuaTable):
+                        obj.set(parts[-1], fn)
+            elif kind == "assign":
+                _, targets, exprs = st
+                vals = self._to_list([self._eval(e, env) for e in exprs])
+                for i, tgt in enumerate(targets):
+                    v = vals[i] if i < len(vals) else None
+                    if tgt[0] == "var":
+                        env.set(tgt[1], v)
+                    elif tgt[0] == "index":
+                        tbl = self._first(self._eval(tgt[1], env))
+                        k = self._first(self._eval(tgt[2], env))
+                        if isinstance(tbl, _LuaTable):
+                            tbl.set(k, v)
+            elif kind == "expr_stmt":
+                self._eval(st[1], env)
+            elif kind == "return":
+                vals = self._to_list([self._eval(e, env) for e in st[1]])
+                raise _ReturnSig(vals)
+            elif kind == "break":
+                raise _BreakSig()
+            elif kind == "continue":
+                raise _ContinueSig()
+            elif kind == "do":
+                self._exec_block(st[1], _Env(env))
+            elif kind == "if":
+                _, branches, else_body = st
+                matched = False
+                for cond, body in branches:
+                    if self._truthy(self._first(self._eval(cond, env))):
+                        self._exec_block(body, _Env(env))
+                        matched = True
+                        break
+                if not matched and else_body is not None:
+                    self._exec_block(else_body, _Env(env))
+            elif kind == "while":
+                _, cond, body = st
+                while self._truthy(self._first(self._eval(cond, env))):
+                    self._tick()
+                    try:
+                        self._exec_block(body, _Env(env))
+                    except _ContinueSig:
+                        continue
+                    except _BreakSig:
+                        break
+            elif kind == "repeat":
+                _, body, cond = st
+                while True:
+                    self._tick()
+                    benv = _Env(env)
+                    try:
+                        self._exec_block(body, benv)
+                    except _ContinueSig:
+                        pass
+                    except _BreakSig:
+                        break
+                    if self._truthy(self._first(self._eval(cond, benv))):
+                        break
+            elif kind == "for_num":
+                _, nm, start_e, stop_e, step_e, body = st
+                i = float(self._first(self._eval(start_e, env)))
+                stop = float(self._first(self._eval(stop_e, env)))
+                step = 1.0 if step_e is None else float(self._first(self._eval(step_e, env)))
+                if step == 0.0:
+                    raise _LuauError("for loop step is zero")
+                while (i <= stop) if step > 0 else (i >= stop):
+                    self._tick()
+                    benv = _Env(env)
+                    benv.define(nm, i)
+                    try:
+                        self._exec_block(body, benv)
+                    except _ContinueSig:
+                        pass
+                    except _BreakSig:
+                        break
+                    i += step
+            elif kind == "for_in":
+                _, names, iter_es, body = st
+                iv = self._to_list([self._eval(e, env) for e in iter_es])
+                fn = iv[0] if len(iv) > 0 else None
+                state = iv[1] if len(iv) > 1 else None
+                ctrl = iv[2] if len(iv) > 2 else None
+                while True:
+                    self._tick()
+                    res = self._call(fn, [state, ctrl])
+                    rlist = res.vals if isinstance(res, _Multi) else [res]
+                    if not rlist or rlist[0] is None:
+                        break
+                    ctrl = rlist[0]
+                    benv = _Env(env)
+                    for idx, nm in enumerate(names):
+                        benv.define(nm, rlist[idx] if idx < len(rlist) else None)
+                    try:
+                        self._exec_block(body, benv)
+                    except _ContinueSig:
+                        continue
+                    except _BreakSig:
+                        break
+
+    def _eval(self, node, env):
+        self._tick()
+        kind = node[0]
+        if kind == "lit":
+            return node[1]
+        if kind == "var":
+            return env.get(node[1])
+        if kind == "vararg":
+            return env.get("...")
+        if kind == "func":
+            return _LuaFunc(node[1], node[2], node[3], env)
+        if kind == "if_expr":
+            _, branches, else_val = node
+            for cond, val in branches:
+                if self._truthy(self._first(self._eval(cond, env))):
+                    return self._eval(val, env)
+            return self._eval(else_val, env)
+        if kind == "table":
+            t = _LuaTable()
+            arr_i = 1
+            fields = node[1]
+            nf = len(fields)
+            for idx, (ke, ve) in enumerate(fields):
+                if ke is None:
+                    v = self._eval(ve, env)
+                    if idx == nf - 1 and isinstance(v, _Multi):
+                        for item in v.vals:
+                            t.set(arr_i, item)
+                            arr_i += 1
+                    else:
+                        t.set(arr_i, self._first(v))
+                        arr_i += 1
+                else:
+                    k = self._first(self._eval(ke, env))
+                    v = self._first(self._eval(ve, env))
+                    t.set(k, v)
+            return t
+        if kind == "index":
+            tbl = self._first(self._eval(node[1], env))
+            k = self._first(self._eval(node[2], env))
+            if isinstance(tbl, _LuaTable):
+                return tbl.get(k)
+            if isinstance(tbl, str):
+                slib = self.globals.get("string")
+                return slib.get(k)
+            return None
+        if kind == "call":
+            fn = self._first(self._eval(node[1], env))
+            args = [self._eval(a, env) for a in node[2]]
+            return self._call(fn, args)
+        if kind == "method_call":
+            obj = self._first(self._eval(node[1], env))
+            mname = node[2]
+            if isinstance(obj, _LuaTable):
+                fn = obj.get(mname)
+            elif isinstance(obj, str):
+                fn = self.globals.get("string").get(mname)
+            else:
+                fn = None
+            args = [obj] + [self._eval(a, env) for a in node[3]]
+            return self._call(fn, args)
+        if kind == "un":
+            op = node[1]
+            v = self._first(self._eval(node[2], env))
+            if op == "-":
+                return -float(v)
+            if op == "not":
+                return not self._truthy(v)
+            if op == "#":
+                if isinstance(v, _LuaTable):
+                    return float(v.length())
+                if isinstance(v, str):
+                    return float(len(v))
+                return 0.0
+        if kind == "bin":
+            op = node[1]
+            if op == "and":
+                lv = self._first(self._eval(node[2], env))
+                return lv if not self._truthy(lv) else self._eval(node[3], env)
+            if op == "or":
+                lv = self._first(self._eval(node[2], env))
+                return lv if self._truthy(lv) else self._eval(node[3], env)
+            lv = self._first(self._eval(node[2], env))
+            rv = self._first(self._eval(node[3], env))
+            if op == "+": return float(lv) + float(rv)
+            if op == "-": return float(lv) - float(rv)
+            if op == "*": return float(lv) * float(rv)
+            if op == "/": return self._safe_div(float(lv), float(rv))
+            if op == "//": return self._safe_idiv(float(lv), float(rv))
+            if op == "%":
+                try:
+                    a = float(lv)
+                    b = float(rv)
+                    if b == 0.0 or not math.isfinite(a) or not math.isfinite(b):
+                        return float("nan")
+                    q = a / b
+                    if not math.isfinite(q):
+                        return float("nan")
+                    return a - math.floor(q) * b
+                except (ValueError, OverflowError, ZeroDivisionError):
+                    return float("nan")
+            if op == "^": return self._safe_pow(lv, rv)
+            if op == "..": return str(lv) + str(rv)
+            if op == "==":
+                if type(lv) is bool or type(rv) is bool:
+                    return lv is rv
+                return lv == rv
+            if op == "~=":
+                if type(lv) is bool or type(rv) is bool:
+                    return lv is not rv
+                return lv != rv
+            if op == "<": return lv < rv
+            if op == ">": return lv > rv
+            if op == "<=": return lv <= rv
+            if op == ">=": return lv >= rv
+        raise _LuauError(f"Unknown AST node: {kind}")
+
+
+# =============================================================================
+# Luau Block Pack Auditor
+# =============================================================================
+
+def _euler_deg_mat(rx, ry, rz):
+    """Build 3x3 rotation matrix from Euler angles (degrees) XYZ."""
+    ax, ay, az = math.radians(rx), math.radians(ry), math.radians(rz)
+    cx, sx = math.cos(ax), math.sin(ax)
+    cy, sy = math.cos(ay), math.sin(ay)
+    cz, sz = math.cos(az), math.sin(az)
+    # R = Rz * Ry * Rx
+    return (
+        cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx,
+        sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx,
+        -sy,     cy * sx,                cy * cx,
+    )
+
+
+def _rot_vec(m, x, y, z):
+    return (
+        m[0] * x + m[1] * y + m[2] * z,
+        m[3] * x + m[4] * y + m[5] * z,
+        m[6] * x + m[7] * y + m[8] * z,
+    )
+
+
+def _extract_vec3(t, default=None):
+    if isinstance(t, _LuaTable):
+        x, y, z = t.get(1), t.get(2), t.get(3)
+        if x is not None and y is not None and z is not None:
+            try:
+                return (float(x), float(y), float(z))
+            except (TypeError, ValueError):
+                return None
+    return default
+
+
+def _block_faces(px, py, pz, sx, sy, sz, rx, ry, rz):
+    """Return 6 oriented faces: each is (center, normal, u_axis, v_axis, [4 corners])."""
+    hx, hy, hz = sx * 0.5, sy * 0.5, sz * 0.5
+    m = _euler_deg_mat(rx, ry, rz)
+    ux, uy, uz = _rot_vec(m, 1.0, 0.0, 0.0)
+    vx, vy, vz = _rot_vec(m, 0.0, 1.0, 0.0)
+    wx, wy, wz = _rot_vec(m, 0.0, 0.0, 1.0)
+    axes = (
+        ((ux, uy, uz), hx, (vx, vy, vz), hy, (wx, wy, wz), hz),
+        ((vx, vy, vz), hy, (ux, uy, uz), hx, (wx, wy, wz), hz),
+        ((wx, wy, wz), hz, (ux, uy, uz), hx, (vx, vy, vz), hy),
+    )
+    faces = []
+    for n, hn, a, ha, b, hb in axes:
+        for sign in (1.0, -1.0):
+            nx, ny, nz = n[0] * sign, n[1] * sign, n[2] * sign
+            fcx = px + nx * hn
+            fcy = py + ny * hn
+            fcz = pz + nz * hn
+            ax, ay, az = a[0] * ha, a[1] * ha, a[2] * ha
+            bx, by, bz = b[0] * hb, b[1] * hb, b[2] * hb
+            corners = (
+                (fcx - ax - bx, fcy - ay - by, fcz - az - bz),
+                (fcx + ax - bx, fcy + ay - by, fcz + az - bz),
+                (fcx + ax + bx, fcy + ay + by, fcz + az + bz),
+                (fcx - ax + bx, fcy - ay + by, fcz - az + bz),
+            )
+            faces.append(((fcx, fcy, fcz), (nx, ny, nz), a, b, corners))
+    return faces
+
+
+def _iter_presets(ret_val):
+    """Yield (preset_id, preset_table) from array-keyed or dict-keyed table."""
+    if not isinstance(ret_val, _LuaTable):
+        return
+    for k, v in ret_val.raw_items():
+        if isinstance(v, _LuaTable):
+            parts = v.get("parts")
+            if isinstance(parts, _LuaTable):
+                pid = v.get("id")
+                yield (str(pid) if pid is not None else str(k)), v
+
+
+def audit_blocks_dir(blocks_dir, eps):
+    result = {
+        "scanned": True,
+        "dir": blocks_dir,
+        "files": 0,
+        "presets": 0,
+        "parts": 0,
+        "zfight_count": 0,
+        "oob_bounds_count": 0,
+        "non_positive_size_count": 0,
+        "nan_inf_count": 0,
+        "parse_error_count": 0,
+        "zfights": [],
+        "oob_bounds": [],
+        "non_positive_sizes": [],
+        "nan_infs": [],
+        "parse_errors": [],
+    }
+    if not os.path.isdir(blocks_dir):
+        result["parse_error_count"] += 1
+        result["parse_errors"].append({"file": blocks_dir, "error": "Blocks directory missing or not a directory"})
+        return result
+
+    luau_files = []
+    for root, _, files in os.walk(blocks_dir):
+        for fn in sorted(files):
+            if fn.lower().endswith(".luau"):
+                luau_files.append(os.path.join(root, fn))
+    luau_files.sort()
+
+    for path in luau_files:
+        result["files"] += 1
+        rel = os.path.relpath(path, blocks_dir)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                src = f.read()
+        except OSError as e:
+            result["parse_error_count"] += 1
+            result["parse_errors"].append({"file": rel, "error": f"I/O error: {e}"})
+            continue
+
+        try:
+            toks = _tokenize_luau(src)
+            ast = _LuauParser(toks).parse()
+            interp = _LuauInterp()
+            ret = interp.run(ast)
+        except Exception as e:
+            result["parse_error_count"] += 1
+            result["parse_errors"].append({"file": rel, "error": str(e)})
+            continue
+
+        for preset_id, preset_tbl in _iter_presets(ret):
+            result["presets"] += 1
+            parts_tbl = preset_tbl.get("parts")
+            part_faces = []  # list of (part_idx, faces)
+            for p_key, part in parts_tbl.raw_items():
+                if not isinstance(part, _LuaTable):
+                    continue
+                result["parts"] += 1
+                pos = _extract_vec3(part.get("p") or part.get("pos") or part.get("position"))
+                raw_s = part.get("s")
+                size_src = part.get("sz") or part.get("size") or (raw_s if isinstance(raw_s, _LuaTable) else None)
+                size = _extract_vec3(size_src)
+                rot = _extract_vec3(part.get("r") or part.get("rot") or part.get("rotation"), default=(0.0, 0.0, 0.0))
+                shape = (
+                    part.get("shape")
+                    or part.get("type")
+                    or part.get("class")
+                    or part.get("className")
+                    or part.get("kind")
+                    or part.get("partType")
+                    or part.get("primitive")
+                    or part.get("form")
+                    or (raw_s if isinstance(raw_s, str) else None)
+                    or "Block"
+                )
+
+                if pos is None or size is None or rot is None:
+                    result["parse_error_count"] += 1
+                    result["parse_errors"].append({
+                        "file": rel, "preset": preset_id, "part": p_key,
+                        "error": "Missing or invalid part position/size/rotation",
+                    })
+                    continue
+
+                px, py, pz = pos
+                sx, sy, sz = size
+                rx, ry, rz = rot
+
+                # Non-finite check on position, size, and rotation
+                if not all(math.isfinite(v) for v in (px, py, pz, sx, sy, sz, rx, ry, rz)):
+                    result["nan_inf_count"] += 1
+                    result["nan_infs"].append({
+                        "file": rel, "preset": preset_id, "part": p_key,
+                        "reason": "Non-finite value (nan/inf) in part position, size, or rotation",
+                    })
+                    continue
+
+                # Independent out-of-bounds check
+                if abs(px) > 40.0 or abs(pz) > 40.0 or py < -18.0 or py > 56.0:
+                    result["oob_bounds_count"] += 1
+                    result["oob_bounds"].append({
+                        "file": rel, "preset": preset_id, "part": p_key,
+                        "position": [px, py, pz],
+                        "reason": "Part out of bounds (oob/bounds): |px|>40, |pz|>40, py<-18, or py>56",
+                    })
+
+                # Independent non-positive size check
+                if sx <= 0.0 or sy <= 0.0 or sz <= 0.0:
+                    result["non_positive_size_count"] += 1
+                    result["non_positive_sizes"].append({
+                        "file": rel, "preset": preset_id, "part": p_key,
+                        "size": [sx, sy, sz],
+                        "reason": "Part has non-positive size (non_positive/size): sx<=0, sy<=0, or sz<=0",
+                    })
+                    continue
+
+                if str(shape).lower() == "block":
+                    faces = _block_faces(px, py, pz, sx, sy, sz, rx, ry, rz)
+                    part_faces.append((p_key, faces))
+
+            # Check coplanar overlapping faces between DIFFERENT Block parts
+            npf = len(part_faces)
+            for i in range(npf):
+                pk_a, faces_a = part_faces[i]
+                for j in range(i + 1, npf):
+                    pk_b, faces_b = part_faces[j]
+                    for fc_a, n_a, u_a, v_a, cr_a in faces_a:
+                        ax, ay, az = fc_a
+                        nax, nay, naz = n_a
+                        uax, uay, uaz = u_a
+                        vax, vay, vaz = v_a
+                        for fc_b, n_b, _u_b, _v_b, cr_b in faces_b:
+                            dot_n = nax * n_b[0] + nay * n_b[1] + naz * n_b[2]
+                            if dot_n < _COS_TOL:
+                                continue
+                            # Project both quads onto face A's (u, v) plane
+                            p1 = [
+                                ((c[0] - ax) * uax + (c[1] - ay) * uay + (c[2] - az) * uaz,
+                                 (c[0] - ax) * vax + (c[1] - ay) * vay + (c[2] - az) * vaz)
+                                for c in cr_a
+                            ]
+                            p2 = [
+                                ((c[0] - ax) * uax + (c[1] - ay) * uay + (c[2] - az) * uaz,
+                                 (c[0] - ax) * vax + (c[1] - ay) * vay + (c[2] - az) * vaz)
+                                for c in cr_b
+                            ]
+                            ov = _clip_convex_2d(p1, p2)
+                            if len(ov) < 3:
+                                continue
+                            area = _poly_area_2d(ov)
+                            if area <= _BLOCK_OVERLAP_EPS:
+                                continue
+                            # Exact overlap-region plane separation along n_a (handles slight tilt crossings)
+                            nbx, nby, nbz = n_b
+                            d0 = (fc_b[0] - ax) * nbx + (fc_b[1] - ay) * nby + (fc_b[2] - az) * nbz
+                            sep_tol = eps * 1.0001
+                            has_pos = False
+                            has_neg = False
+                            min_abs_sep = float("inf")
+                            for pu, pv in ov:
+                                rx = pu * uax + pv * vax
+                                ry = pu * uay + pv * vay
+                                rz = pu * uaz + pv * vaz
+                                s = (d0 - (rx * nbx + ry * nby + rz * nbz)) / dot_n
+                                asep = abs(s)
+                                if asep < min_abs_sep:
+                                    min_abs_sep = asep
+                                if s > 0.0:
+                                    has_pos = True
+                                elif s < 0.0:
+                                    has_neg = True
+                            if min_abs_sep <= sep_tol or (has_pos and has_neg):
+                                result["zfight_count"] += 1
+                                if len(result["zfights"]) < 200:
+                                    result["zfights"].append({
+                                        "file": rel,
+                                        "preset": preset_id,
+                                        "part_a": pk_a,
+                                        "part_b": pk_b,
+                                        "overlap_area": area,
+                                    })
+
+    return result
+
+
+# =============================================================================
+# CLI & Main Entrypoint
+# =============================================================================
+
+def main():
+    parser = argparse.ArgumentParser(description="GLB 3D mesh & Luau block-pack auditor")
+    parser.add_argument("--glb-dir", default=None, help="Directory containing .glb files")
+    parser.add_argument("--blocks-dir", default=None, help="Directory containing .luau block packs")
+    parser.add_argument("--eps", type=float, default=1e-3, help="Coplanarity epsilon (default: 1e-3)")
+    parser.add_argument("--json", action="store_true", help="Output structured JSON")
+    parser.add_argument("--strict", action="store_true", help="Exit 1 if any defect is found")
+    parser.add_argument("--skip-glb", action="store_true", help="Skip GLB audit")
+    parser.add_argument("--skip-blocks", action="store_true", help="Skip Luau block audit")
+    args = parser.parse_args()
+
+    if not math.isfinite(args.eps) or args.eps < 0.0:
+        err_msg = f"Invalid --eps value: {args.eps} (must be finite and >= 0)"
+        if args.json:
+            payload = {
+                "ok": False,
+                "strict": args.strict,
+                "eps": args.eps if math.isfinite(args.eps) else None,
+                "error": err_msg,
+                "defect_count": 1,
+            }
+            sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        else:
+            sys.stderr.write(err_msg + "\n")
+        sys.exit(1)
+
+    glb_res = {"scanned": False, "zfight_count": 0, "degenerate_count": 0, "nan_inf_count": 0, "cycle_count": 0, "parse_error_count": 0}
+    blk_res = {"scanned": False, "zfight_count": 0, "oob_bounds_count": 0, "non_positive_size_count": 0, "nan_inf_count": 0, "parse_error_count": 0}
+
+    if not args.skip_glb and args.glb_dir is not None:
+        glb_res = audit_glb_dir(args.glb_dir, args.eps)
+    if not args.skip_blocks and args.blocks_dir is not None:
+        blk_res = audit_blocks_dir(args.blocks_dir, args.eps)
+
+    defect_count = (
+        glb_res["zfight_count"]
+        + glb_res["degenerate_count"]
+        + glb_res["nan_inf_count"]
+        + glb_res["cycle_count"]
+        + glb_res["parse_error_count"]
+        + blk_res["zfight_count"]
+        + blk_res["oob_bounds_count"]
+        + blk_res["non_positive_size_count"]
+        + blk_res["nan_inf_count"]
+        + blk_res["parse_error_count"]
+    )
+    ok = defect_count == 0
+
+    payload = {
+        "ok": ok,
+        "strict": args.strict,
+        "eps": args.eps,
+        "defect_count": defect_count,
+        "glb": glb_res,
+        "blocks": blk_res,
+    }
+
+    if args.json:
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+    else:
+        print(f"Audit {'OK' if ok else 'FAILED'} (defects={defect_count}, eps={args.eps})")
+        if glb_res["scanned"]:
+            print(
+                f"  GLB: files={glb_res['files']} scenes={glb_res['scenes']} tris={glb_res['triangles']} "
+                f"zfight={glb_res['zfight_count']} degen={glb_res['degenerate_count']} "
+                f"nan_inf={glb_res['nan_inf_count']} cycles={glb_res['cycle_count']} "
+                f"errors={glb_res['parse_error_count']}"
+            )
+        if blk_res["scanned"]:
+            print(
+                f"  Blocks: files={blk_res['files']} presets={blk_res['presets']} parts={blk_res['parts']} "
+                f"zfight={blk_res['zfight_count']} oob_bounds={blk_res['oob_bounds_count']} "
+                f"non_positive_size={blk_res['non_positive_size_count']} "
+                f"nan_inf={blk_res['nan_inf_count']} errors={blk_res['parse_error_count']}"
+            )
+
+    if args.strict and not ok:
+        sys.exit(1)
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
