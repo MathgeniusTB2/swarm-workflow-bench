@@ -1797,3 +1797,603 @@ def _lex_luau(src: str) -> List[Tuple[str, Any]]:
         if ch in " \t\r\n\f\v":
             i += 1
             continue
+        # Comments
+        if ch == "-" and i + 1 < n and src[i + 1] == "-":
+            eq = _match_long_bracket(src, i + 2)
+            if eq is not None:
+                _, i = _read_long_string(src, i + 2, eq)
+            else:
+                nl = src.find("\n", i + 2)
+                i = n if nl == -1 else nl + 1
+            continue
+        # Long bracket string
+        if ch == "[":
+            eq = _match_long_bracket(src, i)
+            if eq is not None:
+                s, i = _read_long_string(src, i, eq)
+                tokens.append(("STR", s))
+                continue
+        # Quoted string
+        if ch in ("'", '"'):
+            q = ch
+            i += 1
+            chars: List[str] = []
+            while i < n and src[i] != q:
+                if src[i] == "\\" and i + 1 < n:
+                    nxt = src[i + 1]
+                    if nxt == "n":
+                        chars.append("\n")
+                        i += 2
+                    elif nxt == "t":
+                        chars.append("\t")
+                        i += 2
+                    elif nxt == "r":
+                        chars.append("\r")
+                        i += 2
+                    elif nxt == "\\":
+                        chars.append("\\")
+                        i += 2
+                    elif nxt == '"':
+                        chars.append('"')
+                        i += 2
+                    elif nxt == "'":
+                        chars.append("'")
+                        i += 2
+                    elif nxt == "0":
+                        chars.append("\0")
+                        i += 2
+                    elif nxt == "x" and i + 3 < n:
+                        hx = src[i + 2:i + 4]
+                        try:
+                            chars.append(chr(int(hx, 16)))
+                            i += 4
+                        except ValueError:
+                            chars.append(nxt)
+                            i += 2
+                    elif nxt == "u" and i + 2 < n and src[i + 2] == "{":
+                        close = src.find("}", i + 3)
+                        if close != -1:
+                            try:
+                                chars.append(chr(int(src[i + 3:close], 16)))
+                            except ValueError:
+                                pass
+                            i = close + 1
+                        else:
+                            chars.append(nxt)
+                            i += 2
+                    elif nxt == "\n":
+                        chars.append("\n")
+                        i += 2
+                    elif nxt.isdigit():
+                        j = i + 1
+                        while j < n and j < i + 4 and src[j].isdigit():
+                            j += 1
+                        try:
+                            chars.append(chr(int(src[i + 1:j])))
+                        except ValueError:
+                            pass
+                        i = j
+                    else:
+                        chars.append(nxt)
+                        i += 2
+                else:
+                    chars.append(src[i])
+                    i += 1
+            if i >= n:
+                raise _LuauError("Unterminated string literal")
+            i += 1
+            tokens.append(("STR", "".join(chars)))
+            continue
+        # Numbers
+        if ch.isdigit() or (ch == "." and i + 1 < n and src[i + 1].isdigit()):
+            j = i
+            if ch == "0" and i + 1 < n and src[i + 1] in ("x", "X"):
+                j += 2
+                while j < n and (src[j] in "0123456789abcdefABCDEF_"):
+                    j += 1
+                num_str = src[i:j].replace("_", "")
+                tokens.append(("NUM", float(int(num_str, 16))))
+                i = j
+                continue
+            if ch == "0" and i + 1 < n and src[i + 1] in ("b", "B"):
+                j += 2
+                while j < n and src[j] in "01_":
+                    j += 1
+                num_str = src[i:j].replace("_", "")
+                tokens.append(("NUM", float(int(num_str, 2))))
+                i = j
+                continue
+            while j < n and (src[j].isdigit() or src[j] == "_"):
+                j += 1
+            if j < n and src[j] == "." and (j + 1 >= n or src[j + 1] != "."):
+                j += 1
+                while j < n and (src[j].isdigit() or src[j] == "_"):
+                    j += 1
+            if j < n and src[j] in ("e", "E"):
+                j += 1
+                if j < n and src[j] in ("+", "-"):
+                    j += 1
+                while j < n and (src[j].isdigit() or src[j] == "_"):
+                    j += 1
+            num_str = src[i:j].replace("_", "")
+            try:
+                val = float(num_str)
+            except ValueError:
+                raise _LuauError(f"Invalid number literal: {num_str}")
+            tokens.append(("NUM", val))
+            i = j
+            continue
+        # Identifiers / keywords
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            word = src[i:j]
+            if word in _LUA_KEYWORDS:
+                tokens.append(("KW", word))
+            else:
+                tokens.append(("ID", word))
+            i = j
+            continue
+        # 3-char operators
+        if i + 3 <= n:
+            tri = src[i:i + 3]
+            if tri in _LUA_OPS_3:
+                tokens.append(("OP", tri))
+                i += 3
+                continue
+        # 2-char operators
+        if i + 2 <= n:
+            bi = src[i:i + 2]
+            if bi in _LUA_OPS_2:
+                tokens.append(("OP", bi))
+                i += 2
+                continue
+        # 1-char operators
+        if ch in _LUA_OPS_1:
+            tokens.append(("OP", ch))
+            i += 1
+            continue
+        raise _LuauError(f"Unexpected character: {ch!r}")
+    tokens.append(("EOF", None))
+    return tokens
+
+
+class _LuauParser:
+    def __init__(self, tokens: List[Tuple[str, Any]]):
+        self.tokens = tokens
+        self.pos = 0
+
+    def peek(self, off: int = 0) -> Tuple[str, Any]:
+        idx = self.pos + off
+        if idx >= len(self.tokens):
+            return ("EOF", None)
+        return self.tokens[idx]
+
+    def advance(self) -> Tuple[str, Any]:
+        t = self.peek()
+        self.pos += 1
+        return t
+
+    def match(self, kind: str, val: Any = None) -> bool:
+        k, v = self.peek()
+        if k == kind and (val is None or v == val):
+            self.pos += 1
+            return True
+        return False
+
+    def expect(self, kind: str, val: Any = None) -> Tuple[str, Any]:
+        k, v = self.peek()
+        if k == kind and (val is None or v == val):
+            self.pos += 1
+            return (k, v)
+        raise _LuauError(f"Expected ({kind}, {val}), got ({k}, {v})")
+
+    def skip_type_expr(self) -> None:
+        """Skip a Luau type annotation expression cleanly."""
+        depth_p = depth_b = depth_a = 0
+        while True:
+            k, v = self.peek()
+            if k == "EOF":
+                break
+            if k == "OP":
+                if v == "(":
+                    depth_p += 1
+                elif v == ")":
+                    if depth_p == 0 and depth_b == 0 and depth_a == 0:
+                        break
+                    depth_p = max(0, depth_p - 1)
+                elif v == "{":
+                    depth_b += 1
+                elif v == "}":
+                    if depth_p == 0 and depth_b == 0 and depth_a == 0:
+                        break
+                    depth_b = max(0, depth_b - 1)
+                elif v == "<":
+                    depth_a += 1
+                elif v == ">":
+                    if depth_p == 0 and depth_b == 0 and depth_a == 0:
+                        break
+                    depth_a = max(0, depth_a - 1)
+                elif depth_p == 0 and depth_b == 0 and depth_a == 0:
+                    if v in ("=", ",", ";", "]") or v in ("+=", "-=", "*=", "/=", "%=", "^=", "..="):
+                        break
+            elif k == "KW" and depth_p == 0 and depth_b == 0 and depth_a == 0:
+                if v in (
+                    "local", "function", "if", "elseif", "else", "end",
+                    "for", "while", "repeat", "until", "return", "do", "then",
+                    "break", "in",
+                ):
+                    break
+            elif k == "ID" and depth_p == 0 and depth_b == 0 and depth_a == 0:
+                # Could be start of next statement if previous token completed a type
+                prev_k, prev_v = self.peek(-1)
+                if prev_k in ("ID", "STR", "KW") and v not in ("and", "or"):
+                    if prev_v not in ("|", "&", "->", "?", ":", "::", "="):
+                        break
+                if prev_k == "OP" and prev_v in (")", "}", ">", "?"):
+                    break
+            self.advance()
+
+    def skip_type_alias_stmt(self) -> None:
+        # type Name<...> = TypeExpr
+        self.advance()  # name
+        if self.match("OP", "<"):
+            da = 1
+            while da > 0 and self.peek()[0] != "EOF":
+                t = self.advance()
+                if t == ("OP", "<"):
+                    da += 1
+                elif t == ("OP", ">"):
+                    da -= 1
+        if self.match("OP", "="):
+            self.skip_type_expr()
+
+    def parse_block(self, stop_kws: Sequence[str] = ()) -> List[Any]:
+        stmts: List[Any] = []
+        stop = set(stop_kws)
+        while True:
+            while self.match("OP", ";"):
+                pass
+            k, v = self.peek()
+            if k == "EOF":
+                break
+            if k == "KW" and v in stop:
+                break
+            stmts.append(self.parse_stmt())
+        return stmts
+
+    def parse_stmt(self) -> Any:
+        k, v = self.peek()
+        if k == "KW":
+            if v == "local":
+                self.advance()
+                if self.match("KW", "function"):
+                    name = self.expect("ID")[1]
+                    fn_node = self.parse_func_body()
+                    return ("local_func", name, fn_node)
+                names: List[str] = []
+                while True:
+                    nm = self.expect("ID")[1]
+                    if self.match("OP", ":"):
+                        self.skip_type_expr()
+                    names.append(nm)
+                    if not self.match("OP", ","):
+                        break
+                exprs: List[Any] = []
+                if self.match("OP", "="):
+                    exprs = self.parse_expr_list()
+                return ("local", names, exprs)
+            if v == "function":
+                self.advance()
+                parts = [self.expect("ID")[1]]
+                while self.match("OP", "."):
+                    parts.append(self.expect("ID")[1])
+                is_method = False
+                if self.match("OP", ":"):
+                    parts.append(self.expect("ID")[1])
+                    is_method = True
+                fn_node = self.parse_func_body(is_method=is_method)
+                return ("func_def", parts, fn_node)
+            if v == "if":
+                self.advance()
+                cond = self.parse_expr()
+                self.expect("KW", "then")
+                body = self.parse_block(("elseif", "else", "end"))
+                branches = [(cond, body)]
+                while self.match("KW", "elseif"):
+                    ec = self.parse_expr()
+                    self.expect("KW", "then")
+                    eb = self.parse_block(("elseif", "else", "end"))
+                    branches.append((ec, eb))
+                else_body: List[Any] = []
+                if self.match("KW", "else"):
+                    else_body = self.parse_block(("end",))
+                self.expect("KW", "end")
+                return ("if", branches, else_body)
+            if v == "for":
+                self.advance()
+                first = self.expect("ID")[1]
+                if self.match("OP", ":"):
+                    self.skip_type_expr()
+                if self.match("OP", "="):
+                    start = self.parse_expr()
+                    self.expect("OP", ",")
+                    end = self.parse_expr()
+                    step = self.parse_expr() if self.match("OP", ",") else ("lit", 1.0)
+                    self.expect("KW", "do")
+                    body = self.parse_block(("end",))
+                    self.expect("KW", "end")
+                    return ("for_num", first, start, end, step, body)
+                names = [first]
+                while self.match("OP", ","):
+                    nm = self.expect("ID")[1]
+                    if self.match("OP", ":"):
+                        self.skip_type_expr()
+                    names.append(nm)
+                self.expect("KW", "in")
+                iters = self.parse_expr_list()
+                self.expect("KW", "do")
+                body = self.parse_block(("end",))
+                self.expect("KW", "end")
+                return ("for_in", names, iters, body)
+            if v == "while":
+                self.advance()
+                cond = self.parse_expr()
+                self.expect("KW", "do")
+                body = self.parse_block(("end",))
+                self.expect("KW", "end")
+                return ("while", cond, body)
+            if v == "repeat":
+                self.advance()
+                body = self.parse_block(("until",))
+                self.expect("KW", "until")
+                cond = self.parse_expr()
+                return ("repeat", body, cond)
+            if v == "do":
+                self.advance()
+                body = self.parse_block(("end",))
+                self.expect("KW", "end")
+                return ("do", body)
+            if v == "return":
+                self.advance()
+                pk, pv = self.peek()
+                if pk == "EOF" or (pk == "KW" and pv in ("end", "else", "elseif", "until")) or (pk == "OP" and pv == ";"):
+                    return ("return", [])
+                return ("return", self.parse_expr_list())
+            if v == "break":
+                self.advance()
+                return ("break",)
+
+        # Contextual Luau keywords: export type / type / continue
+        if k == "ID" and v == "export" and self.peek(1) == ("ID", "type"):
+            self.advance()
+            self.advance()
+            self.skip_type_alias_stmt()
+            return ("nop",)
+        if k == "ID" and v == "type" and self.peek(1)[0] == "ID":
+            # Disambiguate `type Foo = ...` vs `type(x)`
+            self.advance()
+            self.skip_type_alias_stmt()
+            return ("nop",)
+        if k == "ID" and v == "continue":
+            pk, pv = self.peek(1)
+            if pk == "EOF" or (pk == "KW" and pv in ("end", "else", "elseif", "until")) or (pk == "OP" and pv == ";") or pk in ("ID", "KW"):
+                self.advance()
+                return ("continue",)
+
+        # Assignment or function call
+        expr = self.parse_suffixed()
+        pk, pv = self.peek()
+        if pk == "OP" and pv in ("+=", "-=", "*=", "/=", "%=", "^=", "..="):
+            op = self.advance()[1]
+            rhs = self.parse_expr()
+            return ("aug_assign", expr, op, rhs)
+        if pk == "OP" and pv in (",", "="):
+            targets = [expr]
+            while self.match("OP", ","):
+                targets.append(self.parse_suffixed())
+            self.expect("OP", "=")
+            rhs_list = self.parse_expr_list()
+            return ("assign", targets, rhs_list)
+        return ("expr_stmt", expr)
+
+    def parse_func_body(self, is_method: bool = False) -> Any:
+        # Optional generic type params <T, U>
+        if self.match("OP", "<"):
+            da = 1
+            while da > 0 and self.peek()[0] != "EOF":
+                t = self.advance()
+                if t == ("OP", "<"):
+                    da += 1
+                elif t == ("OP", ">"):
+                    da -= 1
+        self.expect("OP", "(")
+        params: List[str] = ["self"] if is_method else []
+        has_vararg = False
+        if not self.match("OP", ")"):
+            while True:
+                if self.match("OP", "..."):
+                    has_vararg = True
+                    if self.match("OP", ":"):
+                        self.skip_type_expr()
+                    self.expect("OP", ")")
+                    break
+                p = self.expect("ID")[1]
+                if self.match("OP", ":"):
+                    self.skip_type_expr()
+                params.append(p)
+                if not self.match("OP", ","):
+                    self.expect("OP", ")")
+                    break
+        # Optional return type annotation
+        if self.match("OP", ":"):
+            self.skip_type_expr()
+        body = self.parse_block(("end",))
+        self.expect("KW", "end")
+        return ("func", params, has_vararg, body)
+
+    def parse_expr_list(self) -> List[Any]:
+        exprs = [self.parse_expr()]
+        while self.match("OP", ","):
+            exprs.append(self.parse_expr())
+        return exprs
+
+    def parse_expr(self) -> Any:
+        return self.parse_or()
+
+    def parse_or(self) -> Any:
+        left = self.parse_and()
+        while self.match("KW", "or"):
+            right = self.parse_and()
+            left = ("bin", "or", left, right)
+        return left
+
+    def parse_and(self) -> Any:
+        left = self.parse_cmp()
+        while self.match("KW", "and"):
+            right = self.parse_cmp()
+            left = ("bin", "and", left, right)
+        return left
+
+    def parse_cmp(self) -> Any:
+        left = self.parse_concat()
+        while True:
+            pk, pv = self.peek()
+            if pk == "OP" and pv in ("<", ">", "<=", ">=", "~=", "=="):
+                op = self.advance()[1]
+                right = self.parse_concat()
+                left = ("bin", op, left, right)
+            else:
+                break
+        return left
+
+    def parse_concat(self) -> Any:
+        left = self.parse_add()
+        if self.match("OP", ".."):
+            right = self.parse_concat()
+            return ("bin", "..", left, right)
+        return left
+
+    def parse_add(self) -> Any:
+        left = self.parse_mul()
+        while True:
+            pk, pv = self.peek()
+            if pk == "OP" and pv in ("+", "-"):
+                op = self.advance()[1]
+                right = self.parse_mul()
+                left = ("bin", op, left, right)
+            else:
+                break
+        return left
+
+    def parse_mul(self) -> Any:
+        left = self.parse_unary()
+        while True:
+            pk, pv = self.peek()
+            if pk == "OP" and pv in ("*", "/", "//", "%"):
+                op = self.advance()[1]
+                right = self.parse_unary()
+                left = ("bin", op, left, right)
+            else:
+                break
+        return left
+
+    def parse_unary(self) -> Any:
+        """Lua/Luau precedence: ^ binds TIGHTER than unary -, not, #."""
+        pk, pv = self.peek()
+        if (pk == "KW" and pv == "not") or (pk == "OP" and pv in ("-", "#")):
+            op = self.advance()[1]
+            operand = self.parse_unary()
+            return ("un", op, operand)
+        return self.parse_power()
+
+    def parse_power(self) -> Any:
+        base = self.parse_suffixed()
+        if self.match("OP", "^"):
+            exp = self.parse_unary()
+            return ("bin", "^", base, exp)
+        return base
+
+    def parse_suffixed(self) -> Any:
+        node = self.parse_primary()
+        while True:
+            if self.match("OP", "."):
+                field = self.expect("ID")[1]
+                node = ("index", node, ("lit", field))
+            elif self.match("OP", "["):
+                key = self.parse_expr()
+                self.expect("OP", "]")
+                node = ("index", node, key)
+            elif self.match("OP", ":"):
+                method = self.expect("ID")[1]
+                args = self.parse_call_args()
+                node = ("method_call", node, method, args)
+            elif self.peek() == ("OP", "(") or self.peek() == ("OP", "{") or self.peek()[0] == "STR":
+                args = self.parse_call_args()
+                node = ("call", node, args)
+            elif self.match("OP", "::"):
+                # Luau type assertion: expr :: Type
+                self.skip_type_expr()
+            else:
+                break
+        return node
+
+    def parse_call_args(self) -> List[Any]:
+        if self.match("OP", "("):
+            if self.match("OP", ")"):
+                return []
+            args = self.parse_expr_list()
+            self.expect("OP", ")")
+            return args
+        if self.peek() == ("OP", "{"):
+            return [self.parse_table()]
+        if self.peek()[0] == "STR":
+            return [("lit", self.advance()[1])]
+        raise _LuauError(f"Expected call args, got {self.peek()}")
+
+    def parse_primary(self) -> Any:
+        k, v = self.peek()
+        if k == "OP" and v == "(":
+            self.advance()
+            expr = self.parse_expr()
+            self.expect("OP", ")")
+            return ("paren", expr)
+        if k == "NUM":
+            self.advance()
+            return ("lit", v)
+        if k == "STR":
+            self.advance()
+            return ("lit", v)
+        if k == "KW":
+            if v == "nil":
+                self.advance()
+                return ("lit", None)
+            if v == "true":
+                self.advance()
+                return ("lit", True)
+            if v == "false":
+                self.advance()
+                return ("lit", False)
+            if v == "function":
+                self.advance()
+                return self.parse_func_body()
+            if v == "if":
+                # Luau if-then-else expression
+                self.advance()
+                cond = self.parse_expr()
+                self.expect("KW", "then")
+                t_expr = self.parse_expr()
+                elifs = []
+                while self.match("KW", "elseif"):
+                    ec = self.parse_expr()
+                    self.expect("KW", "then")
+                    ev = self.parse_expr()
+                    elifs.append((ec, ev))
+                self.expect("KW", "else")
+                f_expr = self.parse_expr()
+                return ("if_expr", cond, t_expr, elifs, f_expr)
+        if k == "OP" and v == "{":
+            return self.parse_table()
+        if k == "OP" and v == "...":
+            self.advance()
